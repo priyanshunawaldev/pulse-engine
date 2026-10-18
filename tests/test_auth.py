@@ -124,3 +124,53 @@ async def test_api_rate_limit_exceeded_429(client: httpx.AsyncClient, test_redis
     r2 = await client.get("/v1/accounts", headers=headers)
     assert r2.status_code == 429
     assert "Rate limit exceeded" in r2.json()["detail"]
+
+
+def test_pbkdf2_cryptographic_key_and_secret_derivation():
+    from app.core.security import (
+        hash_api_key,
+        hash_client_secret,
+        verify_api_key,
+        verify_client_secret,
+    )
+
+    test_key = "pk_live_sec_test_random_entropy_key_12345"
+    test_secret = "sec_test_oauth_client_secret_67890"
+
+    # API Key hashing & verification
+    key_hash = hash_api_key(test_key)
+    assert len(key_hash) == 64
+    assert verify_api_key(test_key, key_hash) is True
+    assert verify_api_key("pk_live_wrong_key", key_hash) is False
+
+    # Client Secret hashing & verification
+    secret_hash = hash_client_secret(test_secret)
+    assert len(secret_hash) == 64
+    assert verify_client_secret(test_secret, secret_hash) is True
+    assert verify_client_secret("sec_wrong_secret", secret_hash) is False
+
+    # Custom salt verification
+    custom_salt = b"test_dedicated_salt_bytes_12345"
+    custom_hash = hash_api_key(test_key, salt=custom_salt)
+    assert custom_hash != key_hash
+    assert verify_api_key(test_key, custom_hash, salt=custom_salt) is True
+    assert verify_api_key(test_key, custom_hash) is False
+
+
+@pytest.mark.asyncio
+async def test_oauth_token_invalid_client_credentials(client: httpx.AsyncClient):
+    # 1. Invalid secret for existing client
+    resp1 = await client.post(
+        "/v1/auth/token",
+        json={"client_id": TEST_CLIENT_ID, "client_secret": "completely_wrong_secret"},
+    )
+    assert resp1.status_code == 401
+    assert "Invalid client credentials" in resp1.json()["detail"]
+
+    # 2. Non-existent client (exercises timing side-channel mitigation)
+    resp2 = await client.post(
+        "/v1/auth/token",
+        json={"client_id": "client_nonexistent_id", "client_secret": "any_secret"},
+    )
+    assert resp2.status_code == 401
+    assert "Invalid client credentials" in resp2.json()["detail"]

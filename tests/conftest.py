@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 from collections.abc import AsyncGenerator
 
 import fakeredis.aioredis
@@ -80,7 +79,7 @@ async def test_session_factory(test_engine):
 
 @pytest.fixture
 async def test_db(test_session_factory) -> AsyncGenerator[AsyncSession, None]:
-    from app.core.security import hash_api_key
+    from app.core.security import hash_api_key, hash_client_secret
     from app.models.auth import APIKeyRecord, ClientRecord
 
     async with test_session_factory() as session:
@@ -94,7 +93,7 @@ async def test_db(test_session_factory) -> AsyncGenerator[AsyncSession, None]:
         session.add(api_key_rec)
 
         # Seed test OAuth Client
-        secret_hash = hashlib.sha256(TEST_CLIENT_SECRET.encode("utf-8")).hexdigest()
+        secret_hash = hash_client_secret(TEST_CLIENT_SECRET)
         client_rec = ClientRecord(
             client_id=TEST_CLIENT_ID,
             client_secret_hash=secret_hash,

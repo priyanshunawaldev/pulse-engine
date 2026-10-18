@@ -1,3 +1,4 @@
+import secrets
 from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Security, status
@@ -50,7 +51,7 @@ async def get_current_auth(
         )
         result = await session.execute(stmt)
         record = result.scalar_one_or_none()
-        if record:
+        if record and secrets.compare_digest(record.key_hash, key_hash):
             auth_ctx = AuthContext(
                 auth_type="api_key",
                 identifier=f"apikey:{record.id}",

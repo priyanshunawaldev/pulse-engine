@@ -39,3 +39,6 @@ video/node_modules/
 video/out/
 node_modules/
 
+# Local engineering incident reference (not for public repo)
+LOCAL_ENGINEERING_INCIDENTS_FULL.md
+

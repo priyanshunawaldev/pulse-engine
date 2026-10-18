@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.logging import logger
 from app.core.redis import get_redis_dep
 
 router = APIRouter()
@@ -32,7 +33,8 @@ async def health_ready(
         await session.execute(text("SELECT 1"))
         health_status["postgres"] = "ok"
     except Exception as exc:
-        health_status["postgres"] = f"error: {exc}"
+        logger.error("health_check_postgres_failed", error=str(exc))
+        health_status["postgres"] = "unavailable"
         health_status["status"] = "degraded"
 
     # 2. Check Redis
@@ -41,7 +43,8 @@ async def health_ready(
         if pong:
             health_status["redis"] = "ok"
     except Exception as exc:
-        health_status["redis"] = f"error: {exc}"
+        logger.error("health_check_redis_failed", error=str(exc))
+        health_status["redis"] = "unavailable"
         health_status["status"] = "degraded"
 
     if health_status["status"] != "ok":
