@@ -131,6 +131,53 @@ A scheduled Celery Beat task runs nightly across all accounts:
 
 ### Prerequisites
 - Docker & Docker Compose installed.
+- `.env` file configured with your secrets (see below).
+
+### Environment Configuration
+
+**IMPORTANT**: Before running, create your `.env` file:
+
+```bash
+# Copy the template
+cp .env.example .env
+
+# Edit .env and set your actual secrets
+# NEVER commit .env to git (it's already in .gitignore)
+```
+
+**Required Environment Variables**:
+```bash
+# Security (CRITICAL - Generate strong random values)
+SECRET_KEY=your_secret_key_here
+POSTGRES_PASSWORD=your_db_password_here
+WEBHOOK_SECRET=your_webhook_secret_here
+
+# Database
+POSTGRES_USER=postgres
+POSTGRES_DB=pulseengine
+DATABASE_URL=postgresql+asyncpg://postgres:your_db_password_here@postgres:5432/pulseengine
+
+# Redis & Celery
+REDIS_URL=redis://redis:6379/0
+CELERY_BROKER_URL=redis://redis:6379/1
+CELERY_RESULT_BACKEND=redis://redis:6379/2
+
+# Application
+APP_NAME=PulseEngine
+APP_ENV=production
+DEBUG=false
+RATE_LIMIT_REQUESTS=1000
+RATE_LIMIT_WINDOW_SECONDS=60
+```
+
+**Generate Secure Secrets**:
+```bash
+# Generate a SECRET_KEY
+python -c "import secrets; print(secrets.token_urlsafe(64))"
+
+# Generate WEBHOOK_SECRET
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 ### Spin up the Entire Platform
 ```bash
