@@ -39,6 +39,14 @@ video/node_modules/
 video/out/
 node_modules/
 
-# Local engineering incident reference (not for public repo)
+# Sensitive / local files (never commit to GitHub)
+.env
+!.env.example
+
+# Production secrets template
+.env.production.example
+
+# Local reference files stored outside git scope
+D:\Job Prep\pulse-engine-local-ref\*
 LOCAL_ENGINEERING_INCIDENTS_FULL.md
 
