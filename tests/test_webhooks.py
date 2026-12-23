@@ -8,7 +8,6 @@ import pytest
 
 from app.workers.tasks import (
     _dispatch_webhook_async,
-    _trigger_webhooks_for_transaction_async,
     generate_hmac_signature,
 )
 
@@ -108,15 +107,17 @@ async def test_webhook_delivery_dlq_on_repeated_failure(test_db, client: httpx.A
         headers=auth_headers,
     )).json()
 
-    # Trigger delivery creation directly
-    delivery_ids = await _trigger_webhooks_for_transaction_async(
-        transaction_id_str=tx["id"],
-        account_ids_str=[acc["id"], acc_sink["id"]],
-        event_type="transaction.completed",
-        session=test_db,
-    )
-    assert len(delivery_ids) == 1
-    delivery_id = delivery_ids[0]
+    # Outbox record is created atomically with the payment transaction itself
+    pending_resp = await client.get(f"/v1/webhooks/{sub['id']}/deliveries?status=PENDING", headers=auth_headers)
+    assert pending_resp.status_code == 200
+    pending_items = pending_resp.json()["items"]
+    assert len(pending_items) == 1
+    assert pending_items[0]["transaction_id"] == tx["id"]
+    delivery_id = pending_items[0]["id"]
+
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.webhook import WebhookDelivery
 
     # Mock failing HTTP client
     with patch("httpx.AsyncClient.post", side_effect=httpx.ConnectError("Connection refused by endpoint")):
@@ -124,9 +125,24 @@ async def test_webhook_delivery_dlq_on_repeated_failure(test_db, client: httpx.A
         with pytest.raises(httpx.ConnectError):
             await _dispatch_webhook_async(delivery_id, session=test_db)
 
+        # Immediate retry before next_retry_at must be skipped by lease/backoff guard
+        assert await _dispatch_webhook_async(delivery_id, session=test_db) is False
+
+        # Simulate backoff expiry so Attempt 2 is eligible
+        import uuid
+
+        row = await test_db.get(WebhookDelivery, uuid.UUID(delivery_id))
+        row.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        await test_db.commit()
+
         # Attempt 2: should raise and record attempt_count=2, status=FAILED
         with pytest.raises(httpx.ConnectError):
             await _dispatch_webhook_async(delivery_id, session=test_db)
+
+        # Simulate backoff expiry so Attempt 3 is eligible
+        row = await test_db.get(WebhookDelivery, uuid.UUID(delivery_id))
+        row.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        await test_db.commit()
 
         # Attempt 3: max retries reached -> moves to DLQ
         result = await _dispatch_webhook_async(delivery_id, session=test_db)

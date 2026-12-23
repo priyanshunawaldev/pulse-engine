@@ -71,9 +71,20 @@ async def test_redis_token_bucket_rate_limiter(test_redis):
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_and_client_endpoints(client: httpx.AsyncClient):
-    # 1. Create API Key
-    key_resp = await client.post("/v1/auth/api-keys", json={"name": "Integration Test Key"})
+async def test_create_api_key_and_client_endpoints(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+):
+    # 0. Anonymous creation must be rejected
+    assert (await client.post("/v1/auth/api-keys", json={"name": "Anon Key"})).status_code == 401
+    assert (await client.post("/v1/auth/clients", json={"name": "Anon Client"})).status_code == 401
+
+    # 1. Create API Key with admin credentials
+    key_resp = await client.post(
+        "/v1/auth/api-keys",
+        json={"name": "Integration Test Key"},
+        headers=admin_headers,
+    )
     assert key_resp.status_code == 201
     key_data = key_resp.json()
     assert key_data["api_key"].startswith("pk_live_")
@@ -83,8 +94,12 @@ async def test_create_api_key_and_client_endpoints(client: httpx.AsyncClient):
     acc_resp = await client.get("/v1/accounts", headers={"X-API-Key": raw_key})
     assert acc_resp.status_code == 200
 
-    # 3. Register OAuth Client
-    client_resp = await client.post("/v1/auth/clients", json={"name": "Automated Testing Suite Client"})
+    # 3. Register OAuth Client with admin credentials
+    client_resp = await client.post(
+        "/v1/auth/clients",
+        json={"name": "Automated Testing Suite Client"},
+        headers=admin_headers,
+    )
     assert client_resp.status_code == 201
     c_data = client_resp.json()
     assert c_data["client_id"].startswith("client_")
@@ -107,8 +122,16 @@ async def test_invalid_jwt_bearer_token(client: httpx.AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_api_rate_limit_exceeded_429(client: httpx.AsyncClient, test_redis):
-    key_resp = await client.post("/v1/auth/api-keys", json={"name": "Rate Limited Key"})
+async def test_api_rate_limit_exceeded_429(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    test_redis,
+):
+    key_resp = await client.post(
+        "/v1/auth/api-keys",
+        json={"name": "Rate Limited Key"},
+        headers=admin_headers,
+    )
     api_key = key_resp.json()["api_key"]
     headers = {"X-API-Key": api_key}
 

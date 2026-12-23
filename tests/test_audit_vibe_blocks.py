@@ -160,9 +160,17 @@ async def test_runtime_ssrf_blocking_in_worker(test_db):
     test_db.add(rebinding_delivery)
     await test_db.commit()
 
-    # Mock getaddrinfo on event loop to simulate DNS resolution yielding 127.0.0.1
-    mock_addrinfo = [(2, 1, 6, "", ("127.0.0.1", 443))]
-    with patch("asyncio.base_events.BaseEventLoop.getaddrinfo", return_value=mock_addrinfo):
+    # Mock getaddrinfo ONLY for the target attacker hostname so Postgres connects normally
+    import asyncio
+
+    real_getaddrinfo = asyncio.base_events.BaseEventLoop.getaddrinfo
+
+    async def _targeted_getaddrinfo(self, host, port, *args, **kwargs):
+        if host == "attacker-rebinding.org":
+            return [(2, 1, 6, "", ("127.0.0.1", port or 443))]
+        return await real_getaddrinfo(self, host, port, *args, **kwargs)
+
+    with patch("asyncio.base_events.BaseEventLoop.getaddrinfo", new=_targeted_getaddrinfo):
         rebinding_success = await _dispatch_webhook_async(str(rebinding_delivery.id), session=test_db)
         assert rebinding_success is False
 

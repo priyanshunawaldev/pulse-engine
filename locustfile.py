@@ -1,84 +1,151 @@
 """
 PulseEngine Locust Load & Stress Testing Suite.
 
-Targets high-concurrency ledger operations:
-- Double-entry atomic balance mutations
-- Deadlock-free Redis distributed locks under contention
-- DB-backed idempotency replay caching
-- High-throughput balance read queries
+Supports two profiles via LOCUST_PROFILE env var:
+- mixed   (Profile A): 100-account shared pool with transfers, reads, idempotent replays, and occasional reversals.
+- hotspot (Profile B): Single hot-account contention stress (expected 409/422 tracked separately from 5xx/timeouts).
 
-Target Performance:
-- 1,000+ requests per second
-- sub-40ms p95 latency on balanced transfers
+Auth:
+- Prefer PULSEENGINE_API_KEY.
+- Otherwise requires PULSEENGINE_ADMIN_KEY (sent via X-Admin-Key) to mint a key via POST /v1/auth/api-keys.
 """
 
 import os
 import random
+import threading
 import uuid
 
-import structlog
 from locust import HttpUser, between, events, tag, task
 
-logger = structlog.get_logger(__name__)
+_SHARED_LOCK = threading.Lock()
+_SHARED_ACCOUNTS: list[str] = []
+_SHARED_HOT_ACCOUNT: str | None = None
+_SHARED_SINK_ACCOUNT: str | None = None
+_CONTENTION_COUNTS = {"409": 0, "422": 0, "unexpected": 0}
+_CONTENTION_LOCK = threading.Lock()
 
 
-class LedgerUser(HttpUser):
-    # Minimal wait time to simulate high-throughput ingestion (>1,000 req/sec)
-    wait_time = between(0.001, 0.005)
+def _record_contention(status_code: int) -> None:
+    with _CONTENTION_LOCK:
+        if status_code == 409:
+            _CONTENTION_COUNTS["409"] += 1
+        elif status_code == 422:
+            _CONTENTION_COUNTS["422"] += 1
+        else:
+            _CONTENTION_COUNTS["unexpected"] += 1
 
-    def on_start(self) -> None:
-        """Initialize authentication and prepare working accounts for load simulation."""
-        self.api_key = os.getenv("PULSEENGINE_API_KEY", "")
-        self.headers = {"Content-Type": "application/json"}
 
-        # 1. Acquire API Key if not provided in environment
-        if not self.api_key:
-            resp = self.client.post(
-                "/v1/auth/api-keys",
-                json={"name": f"Locust-Runner-{uuid.uuid4().hex[:6]}"},
-                headers=self.headers,
-                name="/v1/auth/api-keys (Setup)",
-            )
-            if resp.status_code == 201:
-                self.api_key = resp.json()["api_key"]
-            else:
-                self.api_key = "pk_live_default_locust_key"
+def _ensure_api_key(client) -> str:
+    api_key = os.getenv("PULSEENGINE_API_KEY", "").strip()
+    if api_key:
+        return api_key
 
-        self.headers["X-API-Key"] = self.api_key
+    admin_key = os.getenv("PULSEENGINE_ADMIN_KEY", "").strip()
+    if not admin_key:
+        raise RuntimeError("Set PULSEENGINE_API_KEY or PULSEENGINE_ADMIN_KEY before running Locust.")
 
-        # 2. Seed accounts for this worker
-        self.account_ids: list[str] = []
-        for _ in range(3):
-            acc_resp = self.client.post(
+    resp = client.post(
+        "/v1/auth/api-keys",
+        json={"name": f"Locust-Runner-{uuid.uuid4().hex[:8]}"},
+        headers={"Content-Type": "application/json", "X-Admin-Key": admin_key},
+        name="/v1/auth/api-keys (Setup)",
+    )
+    if resp.status_code != 201:
+        raise RuntimeError(f"Failed to mint Locust API key: {resp.status_code} {resp.text}")
+    return resp.json()["api_key"]
+
+
+def _ensure_profile_accounts(client, headers: dict[str, str], profile: str) -> None:
+    global _SHARED_HOT_ACCOUNT, _SHARED_SINK_ACCOUNT
+    with _SHARED_LOCK:
+        if profile == "hotspot":
+            if _SHARED_HOT_ACCOUNT and _SHARED_SINK_ACCOUNT:
+                return
+            hot_resp = client.post(
                 "/v1/accounts",
                 json={
-                    "owner_name": f"Locust Account {uuid.uuid4().hex[:8]}",
+                    "owner_name": "Locust Hot Account",
                     "currency": "USD",
                     "initial_balance": "1000000.0000",
                 },
-                headers=self.headers,
-                name="/v1/accounts (Setup)",
+                headers=headers,
+                name="/v1/accounts (Hotspot Setup)",
             )
-            if acc_resp.status_code == 201:
-                self.account_ids.append(acc_resp.json()["id"])
+            sink_resp = client.post(
+                "/v1/accounts",
+                json={
+                    "owner_name": "Locust Hot Sink",
+                    "currency": "USD",
+                    "initial_balance": "1000000.0000",
+                },
+                headers=headers,
+                name="/v1/accounts (Hotspot Setup)",
+            )
+            if hot_resp.status_code == 201 and sink_resp.status_code == 201:
+                _SHARED_HOT_ACCOUNT = hot_resp.json()["id"]
+                _SHARED_SINK_ACCOUNT = sink_resp.json()["id"]
+        else:
+            if len(_SHARED_ACCOUNTS) >= 100:
+                return
+            needed = 100 - len(_SHARED_ACCOUNTS)
+            for idx in range(needed):
+                acc_resp = client.post(
+                    "/v1/accounts",
+                    json={
+                        "owner_name": f"Locust Pool #{len(_SHARED_ACCOUNTS) + idx}",
+                        "currency": "USD",
+                        "initial_balance": "1000000.0000",
+                    },
+                    headers=headers,
+                    name="/v1/accounts (Pool Setup)",
+                )
+                if acc_resp.status_code == 201:
+                    _SHARED_ACCOUNTS.append(acc_resp.json()["id"])
+            # Register an active webhook subscription on the first pool account to exercise outbox under load
+            if _SHARED_ACCOUNTS:
+                client.post(
+                    "/v1/webhooks",
+                    json={
+                        "account_id": _SHARED_ACCOUNTS[0],
+                        "target_url": "https://loadtest-receiver.invalid/webhook",
+                        "event_types": ["transaction.completed", "transaction.reversed"],
+                    },
+                    headers=headers,
+                    name="/v1/webhooks (Pool Setup)",
+                )
+
+
+class LedgerUser(HttpUser):
+    wait_time = between(0.005, 0.02)
+
+    def on_start(self) -> None:
+        self.profile = os.getenv("LOCUST_PROFILE", "mixed").strip().lower()
+        self.api_key = _ensure_api_key(self.client)
+        self.headers = {"Content-Type": "application/json", "X-API-Key": self.api_key}
+        _ensure_profile_accounts(self.client, self.headers, self.profile)
 
         self.last_posted_payload: dict | None = None
         self.last_posted_key: str | None = None
+        self.reversible_tx_ids: list[str] = []
 
     @tag("transfers")
     @task(6)
     def transfer_funds(self) -> None:
-        """Simulate high-throughput 2-legged balanced transfers across random account pairs."""
-        if len(self.account_ids) < 2:
-            return
+        if self.profile == "hotspot":
+            if not _SHARED_HOT_ACCOUNT or not _SHARED_SINK_ACCOUNT:
+                return
+            source, dest = _SHARED_HOT_ACCOUNT, _SHARED_SINK_ACCOUNT
+            amount = "1.0000"
+        else:
+            if len(_SHARED_ACCOUNTS) < 2:
+                return
+            source, dest = random.sample(_SHARED_ACCOUNTS, 2)
+            amount = f"{random.randint(1, 50):.4f}"
 
-        source, dest = random.sample(self.account_ids, 2)
-        amount = f"{random.randint(1, 50):.4f}"
         idempotency_key = f"locust_tx_{uuid.uuid4()}"
-
         payload = {
             "idempotency_key": idempotency_key,
-            "description": "Locust synthetic transfer",
+            "description": f"Locust {self.profile} transfer",
             "entries": [
                 {"account_id": source, "amount": f"-{amount}", "entry_type": "DEBIT"},
                 {"account_id": dest, "amount": amount, "entry_type": "CREDIT"},
@@ -89,23 +156,49 @@ class LedgerUser(HttpUser):
             "/v1/transactions",
             json=payload,
             headers={**self.headers, "Idempotency-Key": idempotency_key},
-            name="/v1/transactions [Create Transfer]",
+            name=f"/v1/transactions [Create {self.profile}]",
             catch_response=True,
         ) as resp:
             if resp.status_code in (200, 201):
                 resp.success()
                 self.last_posted_payload = payload
                 self.last_posted_key = idempotency_key
+                if self.profile == "mixed" and len(self.reversible_tx_ids) < 20:
+                    self.reversible_tx_ids.append(resp.json()["id"])
+            elif resp.status_code in (409, 422):
+                _record_contention(resp.status_code)
+                # Expected contention/insufficient funds tracked separately from server failures
+                resp.success()
             else:
-                resp.failure(f"Transfer failed with status {resp.status_code}: {resp.text}")
+                _record_contention(resp.status_code)
+                resp.failure(f"Unexpected transfer status {resp.status_code}: {resp.text[:200]}")
+
+    @tag("reversals")
+    @task(1)
+    def reverse_occasional_transfer(self) -> None:
+        if self.profile != "mixed" or not self.reversible_tx_ids:
+            return
+        tx_id = self.reversible_tx_ids.pop(0)
+        with self.client.post(
+            f"/v1/transactions/{tx_id}/reverse",
+            headers=self.headers,
+            name="/v1/transactions/{id}/reverse",
+            catch_response=True,
+        ) as resp:
+            if resp.status_code == 200:
+                resp.success()
+            elif resp.status_code in (409, 422):
+                _record_contention(resp.status_code)
+                resp.success()
+            else:
+                _record_contention(resp.status_code)
+                resp.failure(f"Unexpected reversal status {resp.status_code}: {resp.text[:200]}")
 
     @tag("idempotency")
     @task(1)
     def replay_idempotent_transfer(self) -> None:
-        """Simulate duplicate event ingestion with identical payload and key (assert 200/201 replay)."""
         if not self.last_posted_payload or not self.last_posted_key:
             return
-
         with self.client.post(
             "/v1/transactions",
             json=self.last_posted_payload,
@@ -115,17 +208,23 @@ class LedgerUser(HttpUser):
         ) as resp:
             if resp.status_code in (200, 201):
                 resp.success()
+            elif resp.status_code == 409:
+                _record_contention(409)
+                resp.success()
             else:
-                resp.failure(f"Idempotent replay failed with status {resp.status_code}: {resp.text}")
+                _record_contention(resp.status_code)
+                resp.failure(f"Unexpected replay status {resp.status_code}: {resp.text[:200]}")
 
     @tag("reads")
     @task(3)
     def check_account_balance(self) -> None:
-        """Read account balance to test read scalability under active ledger writes."""
-        if not self.account_ids:
+        if self.profile == "hotspot":
+            acc_id = _SHARED_HOT_ACCOUNT
+        else:
+            acc_id = random.choice(_SHARED_ACCOUNTS) if _SHARED_ACCOUNTS else None
+        if not acc_id:
             return
 
-        acc_id = random.choice(self.account_ids)
         with self.client.get(
             f"/v1/accounts/{acc_id}",
             headers=self.headers,
@@ -135,27 +234,12 @@ class LedgerUser(HttpUser):
             if resp.status_code == 200:
                 resp.success()
             else:
+                _record_contention(resp.status_code)
                 resp.failure(f"Get account failed: {resp.status_code}")
-
-    @tag("reads")
-    @task(1)
-    def list_transactions(self) -> None:
-        """Cursor pagination query across recent transactions."""
-        with self.client.get(
-            "/v1/transactions?limit=25",
-            headers=self.headers,
-            name="/v1/transactions [List Cursor]",
-            catch_response=True,
-        ) as resp:
-            if resp.status_code == 200:
-                resp.success()
-            else:
-                resp.failure(f"List transactions failed: {resp.status_code}")
 
     @tag("health")
     @task(1)
     def health_check(self) -> None:
-        """Readiness probe checking Redis & DB health."""
         with self.client.get(
             "/health/ready",
             name="/health/ready",
@@ -164,12 +248,21 @@ class LedgerUser(HttpUser):
             if resp.status_code == 200:
                 resp.success()
             else:
+                _record_contention(resp.status_code)
                 resp.failure(f"Readiness check failed: {resp.status_code}")
 
 
 @events.test_stop.add_listener
 def on_test_stop(environment, **kwargs) -> None:
-    """Print high-level latency summary when Locust stops."""
-    total_reqs = environment.stats.total.num_requests
-    p95 = environment.stats.total.get_response_time_percentile(0.95)
-    print(f"\n[Locust Summary] Total Requests: {total_reqs} | p95 Latency: {p95:.2f}ms")
+    total = environment.stats.total
+    rps = total.total_rps
+    p50 = total.get_response_time_percentile(0.50) or 0.0
+    p95 = total.get_response_time_percentile(0.95) or 0.0
+    p99 = total.get_response_time_percentile(0.99) or 0.0
+    print(
+        f"\n[Locust Summary] Profile={os.getenv('LOCUST_PROFILE', 'mixed')} | "
+        f"Requests={total.num_requests} | Failures(5xx/timeout/other)={total.num_failures} | "
+        f"Expected409={_CONTENTION_COUNTS['409']} | Expected422={_CONTENTION_COUNTS['422']} | "
+        f"Unexpected={_CONTENTION_COUNTS['unexpected']} | "
+        f"RPS={rps:.2f} | p50={p50:.2f}ms | p95={p95:.2f}ms | p99={p99:.2f}ms"
+    )

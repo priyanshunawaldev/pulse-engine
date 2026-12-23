@@ -41,8 +41,8 @@ from app.workers.tasks import (
     _trigger_webhooks_for_transaction_async,
     check_runtime_ssrf,
     dispatch_webhook,
+    relay_pending_webhooks_async,
     run_nightly_reconciliation,
-    trigger_webhooks_for_transaction,
 )
 
 # ==============================================================================
@@ -126,14 +126,9 @@ async def test_do_dispatch_webhook_successful_delivery(test_db):
 
 @pytest.mark.asyncio
 async def test_dispatch_webhook_async_without_session(test_db):
-    # Tests the branch: if session is None: async with async_session_factory()
-    mock_sess_cm = AsyncMock()
-    mock_sess_cm.__aenter__.return_value = test_db
-    mock_sess_cm.__aexit__.return_value = None
-
-    with patch("app.workers.tasks.async_session_factory", return_value=mock_sess_cm):
-        result = await _dispatch_webhook_async(str(uuid.uuid4()))
-        assert result is False
+    # Tests the isolated per-task session helper path against real Postgres
+    result = await _dispatch_webhook_async(str(uuid.uuid4()))
+    assert result is False
 
 
 def test_dispatch_webhook_celery_task_retry():
@@ -149,34 +144,130 @@ def test_dispatch_webhook_celery_task_retry():
 
 @pytest.mark.asyncio
 async def test_trigger_webhooks_for_transaction_async_without_session(test_db):
-    mock_sess_cm = AsyncMock()
-    mock_sess_cm.__aenter__.return_value = test_db
-    mock_sess_cm.__aexit__.return_value = None
-
-    with patch("app.workers.tasks.async_session_factory", return_value=mock_sess_cm):
-        result = await _trigger_webhooks_for_transaction_async(
-            str(uuid.uuid4()),
-            [str(uuid.uuid4())],
-            "transaction.completed",
-        )
-        assert result == []
+    result = await _trigger_webhooks_for_transaction_async(
+        str(uuid.uuid4()),
+        [str(uuid.uuid4())],
+        "transaction.completed",
+    )
+    assert result == []
 
 
-def test_trigger_webhooks_for_transaction_sync_fallback():
-    # Test trigger_webhooks_for_transaction when called with and without running loop
+@pytest.mark.asyncio
+async def test_webhook_non_retryable_4xx_goes_straight_to_dlq(test_db):
+    acc = Account(
+        account_number="ACC-DLQ-4XX",
+        owner_name="4xx Tester",
+        currency="USD",
+        initial_balance=Decimal("100.0000"),
+        balance=Decimal("100.0000"),
+        status=AccountStatus.ACTIVE,
+    )
+    test_db.add(acc)
+    await test_db.flush()
+
+    tx = Transaction(idempotency_key="tx_dlq_4xx_key", status=TransactionStatus.COMPLETED)
+    test_db.add(tx)
+    await test_db.flush()
+
+    sub = WebhookSubscription(
+        account_id=acc.id,
+        target_url="https://webhook.site/non-retryable-404",
+        event_types=["transaction.completed"],
+        secret="whsec_test_4xx_secret",
+        is_active=True,
+    )
+    test_db.add(sub)
+    await test_db.flush()
+
+    delivery = WebhookDelivery(
+        subscription_id=sub.id,
+        transaction_id=tx.id,
+        event_type="transaction.completed",
+        payload={"event": "transaction.completed"},
+        status="PENDING",
+    )
+    test_db.add(delivery)
+    await test_db.commit()
+
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.status_code = 404
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
+        ok = await _dispatch_webhook_async(str(delivery.id), session=test_db)
+        assert ok is False
+
+    await test_db.refresh(delivery)
+    assert delivery.status == "DLQ"
+    assert delivery.attempt_count == 1
+    assert delivery.response_status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_webhook_retryable_503_and_relay_lease_recovery(test_db):
+    from datetime import UTC, datetime, timedelta
+
+    acc = Account(
+        account_number="ACC-RETRY-503",
+        owner_name="503 Tester",
+        currency="USD",
+        initial_balance=Decimal("100.0000"),
+        balance=Decimal("100.0000"),
+        status=AccountStatus.ACTIVE,
+    )
+    test_db.add(acc)
+    await test_db.flush()
+
+    tx = Transaction(idempotency_key="tx_retry_503_key", status=TransactionStatus.COMPLETED)
+    test_db.add(tx)
+    await test_db.flush()
+
+    sub = WebhookSubscription(
+        account_id=acc.id,
+        target_url="https://webhook.site/retryable-503",
+        event_types=["transaction.completed"],
+        secret="whsec_test_503_secret",
+        is_active=True,
+    )
+    test_db.add(sub)
+    await test_db.flush()
+
+    delivery = WebhookDelivery(
+        subscription_id=sub.id,
+        transaction_id=tx.id,
+        event_type="transaction.completed",
+        payload={"event": "transaction.completed"},
+        status="PENDING",
+    )
+    test_db.add(delivery)
+    await test_db.commit()
+
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.status_code = 503
+    mock_resp.request = httpx.Request("POST", "https://webhook.site/retryable-503")
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
+        with pytest.raises(httpx.HTTPStatusError):
+            await _dispatch_webhook_async(str(delivery.id), session=test_db)
+
+    await test_db.refresh(delivery)
+    assert delivery.status == "FAILED"
+    assert delivery.attempt_count == 1
+    assert delivery.locked_until is None
+    assert delivery.next_retry_at is not None
+
+    # Simulate an expired PROCESSING lease -> relay must pick it up
+    delivery.status = "PROCESSING"
+    delivery.locked_until = datetime.now(UTC) - timedelta(seconds=5)
+    await test_db.commit()
+
     with patch("app.workers.tasks.dispatch_webhook.delay") as mock_delay:
-        with patch("app.workers.tasks._trigger_webhooks_for_transaction_async", new_callable=AsyncMock, return_value=["deliv-1"]):
-            trigger_webhooks_for_transaction(str(uuid.uuid4()), [str(uuid.uuid4())])
-            assert mock_delay.called
+        picked = await relay_pending_webhooks_async(test_db, min_age_seconds=10)
+        assert picked == 1
+        mock_delay.assert_called_once_with(str(delivery.id))
 
 
 def test_run_nightly_reconciliation_celery_task():
-    with patch("app.workers.tasks.run_reconciliation", new_callable=AsyncMock):
-        mock_sess_cm = AsyncMock()
-        mock_sess_cm.__aenter__.return_value = AsyncMock()
-        mock_sess_cm.__aexit__.return_value = None
-        with patch("app.workers.tasks.async_session_factory", return_value=mock_sess_cm):
-            run_nightly_reconciliation()
+    with patch("app.workers.tasks._run_with_isolated_session", new_callable=AsyncMock) as mock_iso:
+        run_nightly_reconciliation()
+        assert mock_iso.called
 
 
 # ==============================================================================
