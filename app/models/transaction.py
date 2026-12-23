@@ -32,6 +32,12 @@ class Transaction(Base):
         default=TransactionStatus.COMPLETED,
         nullable=False,
     )
+    reversed_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="RESTRICT"),
+        unique=True,
+        index=True,
+        nullable=True,
+    )
     metadata_: Mapped[dict[str, Any] | None] = mapped_column("metadata", JSONType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -39,7 +45,7 @@ class Transaction(Base):
         nullable=False,
     )
 
-    entries: Mapped[list["LedgerEntry"]] = relationship(
+    entries: Mapped[list[LedgerEntry]] = relationship(
         "LedgerEntry",
         back_populates="transaction",
         cascade="all, delete-orphan",
