@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from fastapi.routing import APIRoute
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
@@ -227,22 +226,27 @@ async def test_unauthenticated_auth_endpoints_and_full_route_audit(
     }
 
     dummy_uuid = str(uuid.uuid4())
-    for route in app.routes:
-        if not isinstance(route, APIRoute):
-            continue
-        if route.path in public_paths:
+    openapi_paths = app.openapi().get("paths", {})
+    assert any(path.startswith("/v1/accounts") for path in openapi_paths)
+    assert any(path.startswith("/v1/transactions") for path in openapi_paths)
+
+    for path, path_item in openapi_paths.items():
+        if path in public_paths:
             continue
         url = (
-            route.path.replace("{account_id}", dummy_uuid)
+            path.replace("{account_id}", dummy_uuid)
             .replace("{transaction_id}", dummy_uuid)
             .replace("{subscription_id}", dummy_uuid)
             .replace("{delivery_id}", dummy_uuid)
         )
-        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+        for method_name in sorted(path_item.keys()):
+            method = method_name.upper()
+            if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                continue
             kwargs = {"json": {}} if method in {"POST", "PUT", "PATCH"} else {}
             resp = await client.request(method, url, **kwargs)
             assert resp.status_code == 401, (
-                f"Route {method} {route.path} allowed anonymous access with status {resp.status_code}: {resp.text}"
+                f"Route {method} {path} allowed anonymous access with status {resp.status_code}: {resp.text}"
             )
 
 
@@ -355,7 +359,8 @@ async def test_webhook_outbox_survives_post_commit_crash_and_rolls_back_on_preco
         await sess.commit()
 
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_http:
-        claimed = await _dispatch_webhook_async(str(committed_delivery_id))
+        async with test_session_factory() as sess:
+            claimed = await _dispatch_webhook_async(str(committed_delivery_id), session=sess)
         assert claimed is False
         mock_http.assert_not_called()
 
