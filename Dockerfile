@@ -3,7 +3,7 @@
 # ==============================================================================
 
 # Stage 1: Build & Dependencies
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 
 WORKDIR /build
 
@@ -16,7 +16,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # Stage 2: Production Runtime
-FROM python:3.12-slim AS runtime
+FROM python:3.14-slim AS runtime
 
 # Create unprivileged system user for zero-root production security
 RUN groupadd -r pulseengine && useradd -r -g pulseengine -s /bin/false pulseengine

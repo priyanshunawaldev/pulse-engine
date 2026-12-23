@@ -1,10 +1,10 @@
-import hashlib
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import require_admin_key
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
@@ -12,6 +12,8 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     hash_api_key,
+    hash_client_secret,
+    verify_client_secret,
 )
 from app.models.auth import APIKeyRecord, ClientRecord
 from app.schemas.auth import (
@@ -33,16 +35,22 @@ async def obtain_token(
     session: AsyncSession = Depends(get_db),
 ) -> TokenResponseSchema:
     """Client credentials flow: exchanges client_id and client_secret for JWT access and refresh tokens."""
-    secret_hash = hashlib.sha256(payload.client_secret.encode("utf-8")).hexdigest()
     stmt = select(ClientRecord).where(
         ClientRecord.client_id == payload.client_id,
-        ClientRecord.client_secret_hash == secret_hash,
         ClientRecord.is_active.is_(True),
     )
     result = await session.execute(stmt)
     client = result.scalar_one_or_none()
 
-    if not client:
+    is_valid = False
+    if client:
+        is_valid = verify_client_secret(payload.client_secret, client.client_secret_hash)
+    else:
+        # Constant-time dummy verification to mitigate client enumeration timing attacks
+        dummy_hash = hash_client_secret("dummy_client_secret_for_timing_mitigation")
+        verify_client_secret(payload.client_secret, dummy_hash)
+
+    if not is_valid or not client:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid client credentials.",
@@ -96,6 +104,7 @@ async def refresh_access_token(
 async def generate_api_key(
     payload: APIKeyCreateSchema,
     session: AsyncSession = Depends(get_db),
+    _: None = Depends(require_admin_key),
 ) -> APIKeyResponseSchema:
     """Generate a new API key. Raw key is returned once; subsequent lookups use SHA-256 hash."""
     raw_key = f"pk_live_{secrets.token_urlsafe(32)}"
@@ -122,11 +131,12 @@ async def generate_api_key(
 async def register_client(
     payload: ClientCreateSchema,
     session: AsyncSession = Depends(get_db),
+    _: None = Depends(require_admin_key),
 ) -> ClientCreateResponseSchema:
     """Register a new OAuth client for client_credentials JWT authentication."""
     client_id = f"client_{secrets.token_hex(8)}"
     client_secret = f"sec_{secrets.token_urlsafe(24)}"
-    secret_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
+    secret_hash = hash_client_secret(client_secret)
 
     client = ClientRecord(
         client_id=client_id,

@@ -2,7 +2,17 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
@@ -54,7 +64,8 @@ class WebhookDelivery(Base):
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)  # PENDING | DELIVERED | FAILED | DLQ
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)  # PENDING | PROCESSING | DELIVERED | FAILED | DLQ
     response_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_detail: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -66,6 +77,19 @@ class WebhookDelivery(Base):
     subscription = relationship("WebhookSubscription", back_populates="deliveries")
 
     __table_args__ = (
+        UniqueConstraint(
+            "subscription_id",
+            "transaction_id",
+            "event_type",
+            name="uq_webhook_delivery_sub_tx_event",
+        ),
         Index("ix_webhook_deliveries_status_retry", "status", "next_retry_at"),
         Index("ix_webhook_deliveries_subscription_id_id_desc", subscription_id, id.desc()),
+        Index(
+            "ix_webhook_deliveries_outbox_pending",
+            "status",
+            "next_retry_at",
+            "locked_until",
+            postgresql_where=text("status IN ('PENDING', 'FAILED', 'PROCESSING')"),
+        ),
     )

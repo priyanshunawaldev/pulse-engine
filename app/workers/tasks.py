@@ -5,17 +5,20 @@ import ipaddress
 import json
 import socket
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
-from app.core.database import async_session_factory
 from app.core.logging import logger
+from app.models.base import uuid7_gen
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.schemas.webhook import (
     TEST_DOMAINS,
@@ -25,10 +28,30 @@ from app.schemas.webhook import (
 from app.services.reconciliation_service import run_reconciliation
 from app.workers.celery_app import celery_app
 
+WEBHOOK_LEASE_SECONDS = 60
+WEBHOOK_HTTP_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+
 
 def generate_hmac_signature(secret: str, payload_bytes: bytes) -> str:
     """Generate SHA256 HMAC signature for webhook payload."""
     return hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+
+
+async def _run_with_isolated_session(coro_fn):
+    """Create a per-task NullPool async engine & session and dispose cleanly on exit."""
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+    try:
+        async with session_factory() as session:
+            return await coro_fn(session)
+    finally:
+        await engine.dispose()
 
 
 async def check_runtime_ssrf(target_url: str) -> None:
@@ -37,6 +60,7 @@ async def check_runtime_ssrf(target_url: str) -> None:
     1. Validates syntactic correctness, scheme, and non-private IP/domain rules.
     2. Resolves DNS asynchronously for external hostnames to detect DNS rebinding
        or dynamic domain attacks pointing to loopback, link-local, or private subnets.
+    Honors settings.ALLOW_PRIVATE_WEBHOOK_URLS (default False).
     """
     validate_target_url(target_url)
 
@@ -44,6 +68,9 @@ async def check_runtime_ssrf(target_url: str) -> None:
     hostname = (parsed.hostname or "").lower()
 
     if hostname == "testserver" or any(hostname.endswith(tld) for tld in TEST_DOMAINS):
+        return
+
+    if settings.ALLOW_PRIVATE_WEBHOOK_URLS:
         return
 
     # If hostname is already a valid IP address, validate_target_url already checked it
@@ -71,33 +98,81 @@ async def check_runtime_ssrf(target_url: str) -> None:
         pass
 
 
+def _is_retryable_status(status_code: int) -> bool:
+    """Retry only on 408 Request Timeout, 429 Too Many Requests, or 5xx server errors."""
+    return status_code in (408, 429) or 500 <= status_code < 600
+
+
+async def _claim_webhook_delivery(session: AsyncSession, delivery_id: uuid.UUID) -> bool:
+    """
+    Atomically claim a webhook delivery row with a 60s lease before making outbound HTTP I/O.
+    Returns True if this worker won the claim, False if already delivered/DLQ/actively leased.
+    """
+    now = datetime.now(UTC)
+    lease_until = now + timedelta(seconds=WEBHOOK_LEASE_SECONDS)
+
+    claim_stmt = (
+        update(WebhookDelivery)
+        .where(
+            WebhookDelivery.id == delivery_id,
+            or_(
+                WebhookDelivery.status == "PENDING",
+                and_(
+                    WebhookDelivery.status == "FAILED",
+                    or_(
+                        WebhookDelivery.next_retry_at.is_(None),
+                        WebhookDelivery.next_retry_at <= now,
+                    ),
+                ),
+                and_(
+                    WebhookDelivery.status == "PROCESSING",
+                    WebhookDelivery.locked_until.is_not(None),
+                    WebhookDelivery.locked_until <= now,
+                ),
+            ),
+        )
+        .values(
+            status="PROCESSING",
+            locked_until=lease_until,
+            attempt_count=WebhookDelivery.attempt_count + 1,
+            last_attempt_at=now,
+        )
+        .returning(WebhookDelivery.id)
+    )
+    claimed_id = (await session.execute(claim_stmt)).scalar_one_or_none()
+    await session.commit()
+    return claimed_id is not None
+
+
 async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> bool:
-    """Internal implementation of webhook dispatching."""
+    """Internal implementation of leased webhook dispatching."""
     delivery_id = uuid.UUID(delivery_id_str)
+
+    if not await _claim_webhook_delivery(session, delivery_id):
+        logger.info("webhook_claim_skipped", delivery_id=delivery_id_str)
+        return False
 
     stmt = (
         select(WebhookDelivery)
         .options(selectinload(WebhookDelivery.subscription))
         .where(WebhookDelivery.id == delivery_id)
+        .execution_options(populate_existing=True)
     )
-    result = await session.execute(stmt)
-    delivery = result.scalar_one_or_none()
-
+    delivery = (await session.execute(stmt)).scalar_one_or_none()
     if not delivery:
         logger.error("webhook_delivery_not_found", delivery_id=delivery_id_str)
         return False
 
     subscription = delivery.subscription
-    delivery.attempt_count += 1
-    delivery.last_attempt_at = datetime.now(UTC)
 
-    # Runtime SSRF Guard Check (Vibe Block 26) with DNS Rebinding Protection
+    # Runtime SSRF Guard Check with DNS Rebinding Protection
     try:
         await check_runtime_ssrf(subscription.target_url)
     except ValueError as exc:
         delivery.status = "DLQ"
         delivery.error_detail = f"SSRF security violation: {exc}"
         delivery.next_retry_at = None
+        delivery.locked_until = None
         await session.commit()
         logger.error(
             "webhook_ssrf_blocked",
@@ -118,23 +193,50 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
     }
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=WEBHOOK_HTTP_TIMEOUT, follow_redirects=False) as client:
             response = await client.post(
                 subscription.target_url,
                 content=payload_bytes,
                 headers=headers,
             )
             delivery.response_status_code = response.status_code
-            response.raise_for_status()
 
-        delivery.status = "DELIVERED"
-        delivery.error_detail = None
-        await session.commit()
-        logger.info("webhook_delivered_successfully", delivery_id=delivery_id_str, target_url=subscription.target_url)
-        return True
+        if 200 <= response.status_code < 300:
+            delivery.status = "DELIVERED"
+            delivery.error_detail = None
+            delivery.next_retry_at = None
+            delivery.locked_until = None
+            await session.commit()
+            logger.info(
+                "webhook_delivered_successfully",
+                delivery_id=delivery_id_str,
+                target_url=subscription.target_url,
+            )
+            return True
+
+        # Non-retryable 4xx (except 408 and 429) goes straight to DLQ
+        if not _is_retryable_status(response.status_code):
+            delivery.status = "DLQ"
+            delivery.error_detail = f"Non-retryable HTTP {response.status_code}"
+            delivery.next_retry_at = None
+            delivery.locked_until = None
+            await session.commit()
+            logger.error(
+                "webhook_delivery_dlq_non_retryable",
+                delivery_id=delivery_id_str,
+                status_code=response.status_code,
+            )
+            return False
+
+        raise httpx.HTTPStatusError(
+            f"Retryable HTTP {response.status_code}",
+            request=response.request,
+            response=response,
+        )
 
     except Exception as exc:
-        delivery.error_detail = str(exc)
+        delivery.error_detail = str(exc)[:1024]
+        delivery.locked_until = None
         if delivery.attempt_count >= settings.WEBHOOK_MAX_RETRIES:
             delivery.status = "DLQ"
             delivery.next_retry_at = None
@@ -146,21 +248,20 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
                 error=str(exc),
             )
             return False
-        else:
-            delivery.status = "FAILED"
-            backoff_idx = min(delivery.attempt_count - 1, len(settings.WEBHOOK_RETRY_BACKOFF) - 1)
-            retry_delay = settings.WEBHOOK_RETRY_BACKOFF[backoff_idx]
-            delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=retry_delay)
-            await session.commit()
-            raise exc
+
+        delivery.status = "FAILED"
+        backoff_idx = min(delivery.attempt_count - 1, len(settings.WEBHOOK_RETRY_BACKOFF) - 1)
+        retry_delay = settings.WEBHOOK_RETRY_BACKOFF[backoff_idx]
+        delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=retry_delay)
+        await session.commit()
+        raise exc
 
 
 async def _dispatch_webhook_async(delivery_id_str: str, session: AsyncSession | None = None) -> bool:
-    """Core async worker logic for sending HMAC-signed webhook and tracking delivery/DLQ status."""
+    """Core async worker logic for sending HMAC-signed webhook with lease protection."""
     if session is not None:
         return await _do_dispatch_webhook(session, delivery_id_str)
-    async with async_session_factory() as sess:
-        return await _do_dispatch_webhook(sess, delivery_id_str)
+    return await _run_with_isolated_session(lambda sess: _do_dispatch_webhook(sess, delivery_id_str))
 
 
 @celery_app.task(
@@ -185,83 +286,154 @@ def dispatch_webhook(self, delivery_id: str) -> None:
         raise self.retry(exc=exc, countdown=countdown)
 
 
+async def enqueue_webhook_deliveries(
+    session: AsyncSession,
+    transaction_id: uuid.UUID,
+    account_ids: Sequence[uuid.UUID],
+    event_type: str,
+) -> list[str]:
+    """
+    Transactional Outbox writer: inserts PENDING WebhookDelivery rows inside the
+    caller's active DB transaction. NEVER calls session.commit().
+    """
+    unique_account_ids = list({uuid.UUID(str(aid)) for aid in account_ids})
+    if not unique_account_ids:
+        return []
+
+    stmt = select(WebhookSubscription).where(
+        WebhookSubscription.account_id.in_(unique_account_ids),
+        WebhookSubscription.is_active.is_(True),
+    )
+    subscriptions = list((await session.execute(stmt)).scalars().all())
+    dialect_name = session.get_bind().dialect.name if session.get_bind() is not None else ""
+    spawned_delivery_ids: list[str] = []
+
+    for sub in subscriptions:
+        if event_type not in sub.event_types and "*" not in sub.event_types:
+            continue
+
+        payload = {
+            "event": event_type,
+            "transaction_id": str(transaction_id),
+            "account_id": str(sub.account_id),
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+
+        if dialect_name == "postgresql":
+            ins = (
+                pg_insert(WebhookDelivery)
+                .values(
+                    id=uuid7_gen(),
+                    subscription_id=sub.id,
+                    transaction_id=transaction_id,
+                    event_type=event_type,
+                    payload=payload,
+                    status="PENDING",
+                )
+                .on_conflict_do_nothing(
+                    constraint="uq_webhook_delivery_sub_tx_event"
+                )
+                .returning(WebhookDelivery.id)
+            )
+            created_id = (await session.execute(ins)).scalar_one_or_none()
+            if created_id is not None:
+                spawned_delivery_ids.append(str(created_id))
+        else:
+            delivery = WebhookDelivery(
+                subscription_id=sub.id,
+                transaction_id=transaction_id,
+                event_type=event_type,
+                payload=payload,
+                status="PENDING",
+            )
+            session.add(delivery)
+            await session.flush()
+            spawned_delivery_ids.append(str(delivery.id))
+
+    return spawned_delivery_ids
+
+
 async def _trigger_webhooks_for_transaction_async(
     transaction_id_str: str,
     account_ids_str: list[str],
     event_type: str,
     session: AsyncSession | None = None,
 ) -> list[str]:
-    """Find active webhook subscriptions for affected accounts and generate delivery records."""
+    """Standalone wrapper that enqueues outbox records and commits."""
     account_uuids = [uuid.UUID(aid) for aid in account_ids_str]
     tx_uuid = uuid.UUID(transaction_id_str)
-    spawned_delivery_ids: list[str] = []
 
-    async def _process(sess: AsyncSession):
-        stmt = select(WebhookSubscription).where(
-            WebhookSubscription.account_id.in_(account_uuids),
-            WebhookSubscription.is_active.is_(True),
-        )
-        result = await sess.execute(stmt)
-        subscriptions = list(result.scalars().all())
-
-        for sub in subscriptions:
-            if event_type in sub.event_types or "*" in sub.event_types:
-                delivery = WebhookDelivery(
-                    subscription_id=sub.id,
-                    transaction_id=tx_uuid,
-                    event_type=event_type,
-                    payload={
-                        "event": event_type,
-                        "transaction_id": transaction_id_str,
-                        "account_id": str(sub.account_id),
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    },
-                    status="PENDING",
-                )
-                sess.add(delivery)
-                await sess.flush()
-                spawned_delivery_ids.append(str(delivery.id))
-
+    async def _run(sess: AsyncSession) -> list[str]:
+        ids = await enqueue_webhook_deliveries(sess, tx_uuid, account_uuids, event_type)
         await sess.commit()
+        return ids
 
     if session is not None:
-        await _process(session)
-    else:
-        async with async_session_factory() as sess:
-            await _process(sess)
-
-    return spawned_delivery_ids
+        return await _run(session)
+    return await _run_with_isolated_session(_run)
 
 
-def trigger_webhooks_for_transaction(
-    transaction_id: str,
-    account_ids: list[str],
-    event_type: str = "transaction.completed",
-) -> None:
-    """Post-commit trigger to schedule webhook deliveries via Celery (safe on or off event loop)."""
-    try:
-        try:
-            loop = asyncio.get_running_loop()
-            async def _bg_task():
-                d_ids = await _trigger_webhooks_for_transaction_async(transaction_id, account_ids, event_type)
-                for d_id in d_ids:
-                    dispatch_webhook.delay(d_id)
-            loop.create_task(_bg_task())
-        except RuntimeError:
-            delivery_ids = asyncio.run(
-                _trigger_webhooks_for_transaction_async(transaction_id, account_ids, event_type)
+async def relay_pending_webhooks_async(
+    session: AsyncSession,
+    batch_size: int = 100,
+    min_age_seconds: int = 10,
+) -> int:
+    """
+    Outbox relay sweeper: finds stale PENDING, due FAILED, and lease-expired PROCESSING
+    deliveries using FOR UPDATE SKIP LOCKED on PostgreSQL and dispatches Celery tasks.
+    """
+    now = datetime.now(UTC)
+    pending_cutoff = now - timedelta(seconds=min_age_seconds)
+    dialect_name = session.get_bind().dialect.name if session.get_bind() is not None else ""
+
+    stmt = (
+        select(WebhookDelivery.id)
+        .where(
+            or_(
+                and_(
+                    WebhookDelivery.status == "PENDING",
+                    WebhookDelivery.created_at <= pending_cutoff,
+                ),
+                and_(
+                    WebhookDelivery.status == "FAILED",
+                    or_(
+                        WebhookDelivery.next_retry_at.is_(None),
+                        WebhookDelivery.next_retry_at <= now,
+                    ),
+                ),
+                and_(
+                    WebhookDelivery.status == "PROCESSING",
+                    WebhookDelivery.locked_until.is_not(None),
+                    WebhookDelivery.locked_until <= now,
+                ),
             )
-            for d_id in delivery_ids:
-                dispatch_webhook.delay(d_id)
-    except Exception as exc:
-        logger.warning("trigger_webhooks_failed", error=str(exc))
+        )
+        .order_by(WebhookDelivery.created_at.asc())
+        .limit(batch_size)
+    )
+    if dialect_name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
+
+    delivery_ids = list((await session.execute(stmt)).scalars().all())
+    enqueued = 0
+    for d_id in delivery_ids:
+        try:
+            dispatch_webhook.delay(str(d_id))
+            enqueued += 1
+        except Exception as exc:
+            logger.warning("webhook_relay_enqueue_failed", delivery_id=str(d_id), error=str(exc))
+
+    await session.commit()
+    return enqueued
+
+
+@celery_app.task
+def relay_pending_webhooks() -> int:
+    """Celery Beat task sweeping pending/retry/lease-expired outbox rows every 30s."""
+    return asyncio.run(_run_with_isolated_session(relay_pending_webhooks_async))
 
 
 @celery_app.task
 def run_nightly_reconciliation() -> None:
     """Celery scheduled task running nightly financial audit."""
-    async def _run():
-        async with async_session_factory() as session:
-            await run_reconciliation(session)
-
-    asyncio.run(_run())
+    asyncio.run(_run_with_isolated_session(run_reconciliation))

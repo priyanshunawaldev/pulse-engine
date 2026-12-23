@@ -27,7 +27,7 @@ async def close_redis() -> None:
         _redis_client = None
 
 
-async def get_redis_dep() -> AsyncGenerator[Redis, None]:
+async def get_redis_dep() -> AsyncGenerator[Redis]:
     """FastAPI dependency for async Redis client."""
     client = get_redis()
     yield client

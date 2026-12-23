@@ -66,19 +66,27 @@ def validate_target_url(url: str) -> str:
         raise ValueError("Invalid target URL: hostname is required.")
 
     # Reject localhost explicitly
-    if hostname == "localhost" or hostname.endswith(".localhost"):
-        raise ValueError(f"Webhook target URL '{hostname}' is not permitted (loopback address rejected).")
+    from app.core.config import settings
 
-    # Reject mDNS / local domain names
-    if hostname == "local" or hostname.endswith(".local"):
-        raise ValueError(f"Webhook target URL '{hostname}' is forbidden (local/mDNS address rejected).")
+    if not settings.ALLOW_PRIVATE_WEBHOOK_URLS:
+        if hostname == "localhost" or hostname.endswith(".localhost"):
+            raise ValueError(f"Webhook target URL '{hostname}' is not permitted (loopback address rejected).")
 
-    # Reject cloud metadata hostnames
-    if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(".metadata.google.internal"):
-        raise ValueError(f"Webhook target URL '{hostname}' is forbidden (cloud metadata host).")
+        # Reject mDNS / local domain names
+        if hostname == "local" or hostname.endswith(".local"):
+            raise ValueError(f"Webhook target URL '{hostname}' is forbidden (local/mDNS address rejected).")
+
+        # Reject cloud metadata hostnames
+        if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(".metadata.google.internal"):
+            raise ValueError(f"Webhook target URL '{hostname}' is forbidden (cloud metadata host).")
 
     # Allow test environments and reserved testing TLDs
     if hostname == "testserver" or any(hostname.endswith(tld) for tld in TEST_DOMAINS):
+        return url
+
+    from app.core.config import settings
+
+    if settings.ALLOW_PRIVATE_WEBHOOK_URLS:
         return url
 
     # Validate raw IP addresses

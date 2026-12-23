@@ -42,6 +42,8 @@ async def test_health_ready_postgres_failure(client: httpx.AsyncClient):
         assert resp.status_code == 503
         data = resp.json()
         assert "degraded" in data["detail"]["status"]
+        assert data["detail"]["postgres"] == "unavailable"
+        assert "DB Connection Lost" not in str(data)
     finally:
         del app.dependency_overrides[get_db]
 
@@ -60,6 +62,8 @@ async def test_health_ready_redis_failure(client: httpx.AsyncClient):
         assert resp.status_code == 503
         data = resp.json()
         assert "degraded" in data["detail"]["status"]
+        assert data["detail"]["redis"] == "unavailable"
+        assert "Redis Connection Dropped" not in str(data)
     finally:
         del app.dependency_overrides[get_redis_dep]
 

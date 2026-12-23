@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.core.logging import logger
 
@@ -34,6 +35,7 @@ class DistributedLock:
     """
     Redlock-compatible single-instance distributed lock with atomic Lua release.
     Guarantees only the token owner can release the lock (prevents unlocking after TTL expiry).
+    Fails open to PostgreSQL row locks when Redis is unreachable (logs a structured warning).
     """
 
     def __init__(
@@ -51,6 +53,7 @@ class DistributedLock:
         self._acquire_timeout_ms = acquire_timeout_ms
         self._retry_delay_ms = retry_delay_ms
         self._acquired = False
+        self._failed_open = False
 
     async def acquire(self) -> bool:
         start_time = asyncio.get_event_loop().time()
@@ -58,7 +61,7 @@ class DistributedLock:
         retry_seconds = self._retry_delay_ms / 1000.0
 
         while True:
-            # Atomic set with NX and PX
+            # Atomic set with NX and PX (RedisError propagates to caller for explicit fail-open handling)
             acquired = await self._redis.eval(
                 LUA_ACQUIRE_LOCK,
                 1,
@@ -79,25 +82,36 @@ class DistributedLock:
     async def release(self) -> bool:
         if not self._acquired:
             return False
-        # Atomic release via Lua
-        result = await self._redis.eval(
-            LUA_RELEASE_LOCK,
-            1,
-            self._key,
-            self._token,
-        )
-        self._acquired = False
-        return bool(result == 1)
+        try:
+            result = await self._redis.eval(
+                LUA_RELEASE_LOCK,
+                1,
+                self._key,
+                self._token,
+            )
+            self._acquired = False
+            return bool(result == 1)
+        except (RedisError, OSError) as exc:
+            self._acquired = False
+            logger.warning("redis_lock_release_failed", key=self._key, error=str(exc))
+            return False
 
-    async def __aenter__(self) -> "DistributedLock":
-        acquired = await self.acquire()
+    async def __aenter__(self) -> DistributedLock:
+        try:
+            acquired = await self.acquire()
+        except (RedisError, OSError) as exc:
+            self._failed_open = True
+            self._acquired = False
+            logger.warning("redis_lock_fail_open", key=self._key, error=str(exc))
+            return self
         if not acquired:
             logger.error("lock_acquisition_failed", key=self._key)
             raise LockAcquisitionError(f"Could not acquire lock for {self._key} within timeout")
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        await self.release()
+        if not self._failed_open:
+            await self.release()
 
 
 @asynccontextmanager
@@ -105,14 +119,12 @@ async def acquire_account_locks(
     redis: Redis,
     account_ids: Sequence[uuid.UUID],
     ttl_ms: int = 30_000,
-) -> AsyncGenerator[list[DistributedLock], None]:
+) -> AsyncGenerator[list[DistributedLock]]:
     """
-    CRITICAL DISTRIBUTED SYSTEMS SAFETY PATTERN:
     Acquire locks on all accounts in ASCENDING UUID order.
-    Ascending sort guarantees a strict global acquisition order, eliminating
-    circular wait conditions (deadlocks) across concurrent workers.
+    If Redis is unreachable, logs a structured warning and fails open to
+    PostgreSQL SELECT ... FOR UPDATE (also ordered ASC by account UUID).
     """
-    # Deduplicate and sort accounts by UUID string in ascending order
     sorted_ids = sorted({str(a_id) for a_id in account_ids})
     locks: list[DistributedLock] = []
 
@@ -123,7 +135,16 @@ async def acquire_account_locks(
                 key=f"account:{acc_id_str}",
                 ttl_ms=ttl_ms,
             )
-            acquired = await lock.acquire()
+            try:
+                acquired = await lock.acquire()
+            except (RedisError, OSError) as exc:
+                logger.warning(
+                    "redis_account_locks_fail_open",
+                    account_ids=sorted_ids,
+                    failed_at=acc_id_str,
+                    error=str(exc),
+                )
+                break
             if not acquired:
                 logger.error("account_lock_timeout", account_id=acc_id_str)
                 raise LockAcquisitionError(
@@ -132,9 +153,5 @@ async def acquire_account_locks(
             locks.append(lock)
         yield locks
     finally:
-        # Release in reverse order of acquisition
         for lock in reversed(locks):
-            try:
-                await lock.release()
-            except Exception as e:
-                logger.warning("lock_release_failed", key=lock._key, error=str(e))
+            await lock.release()

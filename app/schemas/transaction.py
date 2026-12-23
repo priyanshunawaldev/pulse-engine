@@ -15,7 +15,7 @@ class EntryCreateSchema(BaseModel):
     entry_type: str = Field(..., pattern="^(DEBIT|CREDIT)$")
 
     @model_validator(mode="after")
-    def validate_sign_and_type(self) -> "EntryCreateSchema":
+    def validate_sign_and_type(self) -> EntryCreateSchema:
         if self.entry_type == "DEBIT" and self.amount >= Decimal("0"):
             raise ValueError("DEBIT amount must be strictly negative (e.g. -100.0000)")
         if self.entry_type == "CREDIT" and self.amount <= Decimal("0"):
@@ -30,7 +30,7 @@ class TransactionCreateSchema(BaseModel):
     metadata: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def validate_double_entry(self) -> "TransactionCreateSchema":
+    def validate_double_entry(self) -> TransactionCreateSchema:
         total = sum((entry.amount for entry in self.entries), Decimal("0.0000"))
         if total != Decimal("0.0000"):
             raise ValueError(f"Double-entry bookkeeping invariant violated: sum of entries must equal 0.0000, got {total}")

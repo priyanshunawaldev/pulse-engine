@@ -71,9 +71,20 @@ async def test_redis_token_bucket_rate_limiter(test_redis):
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_and_client_endpoints(client: httpx.AsyncClient):
-    # 1. Create API Key
-    key_resp = await client.post("/v1/auth/api-keys", json={"name": "Integration Test Key"})
+async def test_create_api_key_and_client_endpoints(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+):
+    # 0. Anonymous creation must be rejected
+    assert (await client.post("/v1/auth/api-keys", json={"name": "Anon Key"})).status_code == 401
+    assert (await client.post("/v1/auth/clients", json={"name": "Anon Client"})).status_code == 401
+
+    # 1. Create API Key with admin credentials
+    key_resp = await client.post(
+        "/v1/auth/api-keys",
+        json={"name": "Integration Test Key"},
+        headers=admin_headers,
+    )
     assert key_resp.status_code == 201
     key_data = key_resp.json()
     assert key_data["api_key"].startswith("pk_live_")
@@ -83,8 +94,12 @@ async def test_create_api_key_and_client_endpoints(client: httpx.AsyncClient):
     acc_resp = await client.get("/v1/accounts", headers={"X-API-Key": raw_key})
     assert acc_resp.status_code == 200
 
-    # 3. Register OAuth Client
-    client_resp = await client.post("/v1/auth/clients", json={"name": "Automated Testing Suite Client"})
+    # 3. Register OAuth Client with admin credentials
+    client_resp = await client.post(
+        "/v1/auth/clients",
+        json={"name": "Automated Testing Suite Client"},
+        headers=admin_headers,
+    )
     assert client_resp.status_code == 201
     c_data = client_resp.json()
     assert c_data["client_id"].startswith("client_")
@@ -107,8 +122,16 @@ async def test_invalid_jwt_bearer_token(client: httpx.AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_api_rate_limit_exceeded_429(client: httpx.AsyncClient, test_redis):
-    key_resp = await client.post("/v1/auth/api-keys", json={"name": "Rate Limited Key"})
+async def test_api_rate_limit_exceeded_429(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    test_redis,
+):
+    key_resp = await client.post(
+        "/v1/auth/api-keys",
+        json={"name": "Rate Limited Key"},
+        headers=admin_headers,
+    )
     api_key = key_resp.json()["api_key"]
     headers = {"X-API-Key": api_key}
 
@@ -124,3 +147,53 @@ async def test_api_rate_limit_exceeded_429(client: httpx.AsyncClient, test_redis
     r2 = await client.get("/v1/accounts", headers=headers)
     assert r2.status_code == 429
     assert "Rate limit exceeded" in r2.json()["detail"]
+
+
+def test_pbkdf2_cryptographic_key_and_secret_derivation():
+    from app.core.security import (
+        hash_api_key,
+        hash_client_secret,
+        verify_api_key,
+        verify_client_secret,
+    )
+
+    test_key = "pk_live_sec_test_random_entropy_key_12345"
+    test_secret = "sec_test_oauth_client_secret_67890"
+
+    # API Key hashing & verification
+    key_hash = hash_api_key(test_key)
+    assert len(key_hash) == 64
+    assert verify_api_key(test_key, key_hash) is True
+    assert verify_api_key("pk_live_wrong_key", key_hash) is False
+
+    # Client Secret hashing & verification
+    secret_hash = hash_client_secret(test_secret)
+    assert len(secret_hash) == 64
+    assert verify_client_secret(test_secret, secret_hash) is True
+    assert verify_client_secret("sec_wrong_secret", secret_hash) is False
+
+    # Custom salt verification
+    custom_salt = b"test_dedicated_salt_bytes_12345"
+    custom_hash = hash_api_key(test_key, salt=custom_salt)
+    assert custom_hash != key_hash
+    assert verify_api_key(test_key, custom_hash, salt=custom_salt) is True
+    assert verify_api_key(test_key, custom_hash) is False
+
+
+@pytest.mark.asyncio
+async def test_oauth_token_invalid_client_credentials(client: httpx.AsyncClient):
+    # 1. Invalid secret for existing client
+    resp1 = await client.post(
+        "/v1/auth/token",
+        json={"client_id": TEST_CLIENT_ID, "client_secret": "completely_wrong_secret"},
+    )
+    assert resp1.status_code == 401
+    assert "Invalid client credentials" in resp1.json()["detail"]
+
+    # 2. Non-existent client (exercises timing side-channel mitigation)
+    resp2 = await client.post(
+        "/v1/auth/token",
+        json={"client_id": "client_nonexistent_id", "client_secret": "any_secret"},
+    )
+    assert resp2.status_code == 401
+    assert "Invalid client credentials" in resp2.json()["detail"]

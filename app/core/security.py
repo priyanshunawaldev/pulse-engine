@@ -1,4 +1,5 @@
 import hashlib
+import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -40,9 +41,50 @@ end
 """
 
 
-def hash_api_key(api_key: str) -> str:
-    """Hash raw API key using SHA-256 for secure storage."""
-    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+# Salt prefix constants for PBKDF2 key derivation
+API_KEY_SALT_PREFIX = b"pulseengine_api_key_salt:"
+CLIENT_SECRET_SALT_PREFIX = b"pulseengine_client_secret_salt:"
+PBKDF2_ITERATIONS = 10_000
+
+
+def hash_api_key(api_key: str, salt: bytes | None = None, iterations: int = PBKDF2_ITERATIONS) -> str:
+    """
+    Hash raw API key using PBKDF2-HMAC-SHA256 for secure, computationally expensive storage.
+    Combines application secret key with a dedicated domain salt prefix to defeat rainbow tables.
+    """
+    effective_salt = salt if salt is not None else (API_KEY_SALT_PREFIX + settings.SECRET_KEY.encode("utf-8"))
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        api_key.encode("utf-8"),
+        effective_salt,
+        iterations=iterations,
+    ).hex()
+
+
+def verify_api_key(plain_api_key: str, hashed_api_key: str, salt: bytes | None = None) -> bool:
+    """Verify raw API key against stored hash using constant-time comparison."""
+    computed_hash = hash_api_key(plain_api_key, salt=salt)
+    return secrets.compare_digest(computed_hash, hashed_api_key)
+
+
+def hash_client_secret(client_secret: str, salt: bytes | None = None, iterations: int = PBKDF2_ITERATIONS) -> str:
+    """
+    Hash OAuth client secret using PBKDF2-HMAC-SHA256 for secure storage.
+    Combines application secret key with a dedicated domain salt prefix to defeat rainbow tables.
+    """
+    effective_salt = salt if salt is not None else (CLIENT_SECRET_SALT_PREFIX + settings.SECRET_KEY.encode("utf-8"))
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        client_secret.encode("utf-8"),
+        effective_salt,
+        iterations=iterations,
+    ).hex()
+
+
+def verify_client_secret(plain_client_secret: str, hashed_client_secret: str, salt: bytes | None = None) -> bool:
+    """Verify raw client secret against stored hash using constant-time comparison."""
+    computed_hash = hash_client_secret(plain_client_secret, salt=salt)
+    return secrets.compare_digest(computed_hash, hashed_client_secret)
 
 
 def create_access_token(data: dict[str, Any], expires_delta: timedelta | None = None) -> str:

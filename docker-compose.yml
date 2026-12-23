@@ -6,9 +6,9 @@ services:
     container_name: pulseengine-postgres
     restart: always
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgrespassword
-      POSTGRES_DB: pulseengine
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     ports:
       - "5432:5432"
     volumes:
@@ -50,16 +50,18 @@ services:
       redis:
         condition: service_healthy
     environment:
-      APP_NAME: PulseEngine
-      APP_ENV: production
-      DEBUG: "false"
-      SECRET_KEY: production_secret_key_pulseengine_distributed_ledger_2026
-      DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/pulseengine
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      RATE_LIMIT_REQUESTS: 1000
-      RATE_LIMIT_WINDOW_SECONDS: 60
+      APP_NAME: ${APP_NAME}
+      APP_ENV: ${APP_ENV}
+      DEBUG: ${DEBUG}
+      SECRET_KEY: ${SECRET_KEY}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
+      ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     ports:
       - "8000:8000"
     command: >
@@ -80,13 +82,15 @@ services:
       redis:
         condition: service_healthy
     environment:
-      APP_NAME: PulseEngine
-      APP_ENV: production
-      SECRET_KEY: production_secret_key_pulseengine_distributed_ledger_2026
-      DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/pulseengine
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      APP_NAME: ${APP_NAME}
+      APP_ENV: ${APP_ENV}
+      SECRET_KEY: ${SECRET_KEY}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
     networks:
       - pulseengine-net
@@ -103,13 +107,15 @@ services:
       redis:
         condition: service_healthy
     environment:
-      APP_NAME: PulseEngine
-      APP_ENV: production
-      SECRET_KEY: production_secret_key_pulseengine_distributed_ledger_2026
-      DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/pulseengine
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      APP_NAME: ${APP_NAME}
+      APP_ENV: ${APP_ENV}
+      SECRET_KEY: ${SECRET_KEY}
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     command: celery -A app.workers.celery_app beat --loglevel=info
     networks:
       - pulseengine-net

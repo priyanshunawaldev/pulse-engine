@@ -24,5 +24,9 @@ celery_app.conf.beat_schedule = {
     "nightly-reconciliation": {
         "task": "app.workers.tasks.run_nightly_reconciliation",
         "schedule": crontab(hour="2", minute="0"),  # Runs daily at 02:00 UTC
-    }
+    },
+    "relay-pending-webhooks": {
+        "task": "app.workers.tasks.relay_pending_webhooks",
+        "schedule": 30.0,  # Every 30 seconds
+    },
 }
