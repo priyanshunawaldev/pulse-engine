@@ -1,91 +1,63 @@
 # Contributing to PulseEngine
 
-Welcome! Whether you're a junior engineer looking at this as a reference portfolio, or considering contributing, this guide will help you navigate the codebase.
+Welcome! Here is how to set up, test, and contribute to PulseEngine.
 
-## 🚀 Quick Start for Contributors
+## Quick Start
 
 ```bash
-# Clone
-cd pulse-engine
+# Set up Python 3.14 environment
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python -r requirements-dev.txt
 
-# Set up environment
-python -m venv .venv
-source .venv/bin/activate  # Linux/Mac
-# .venv\Scripts\activate   # Windows
-pip install -r requirements-dev.txt
+# Start PostgreSQL 16 and Redis 7
+docker compose up -d postgres redis
 
-# Install package in development mode
-pip install -e ".[dev]"
+# Ensure a dedicated *_test database exists
+docker exec pulseengine-postgres psql -U postgres -d postgres -c "CREATE DATABASE pulseengine_test;"
 
-# Start services (requires Docker)
-docker-compose up -d postgres redis
-
-# Run tests
-pytest tests/ --cov=app
+# Run migrations and test suite (requires Postgres *_test DB + Redis)
+export DATABASE_URL=postgresql+asyncpg://postgres:<password>@localhost:5432/pulseengine_test
+export REDIS_URL=redis://localhost:6379/15
+export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
+alembic upgrade head
+pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
 ```
 
-## 🏗️ Project Structure (For New Contributors)
+## Project Structure
 
-```
+```text
 pulse-engine/
 ├── app/
-│   ├── api/            # FastAPI endpoints
-│   ├── core/           # Config, security (PBKDF2), database
-│   ├── services/       # Ledger, locks, idempotency
-│   ├── models/         # SQLAlchemy ORM
-│   └── schemas/        # Pydantic request/response models
-├── tests/              # 70+ automated tests (96.5% coverage)
-├── locustfile.py       # Load testing benchmarks
-├── alembic/            # Database migrations
-└── ENGINEERING_INCIDENTS_AND_LEARNINGS.md  # Real production bug stories
+│   ├── api/            # FastAPI endpoints & fail-closed X-Admin-Key auth
+│   ├── core/           # Config, security (PBKDF2), database, Redis
+│   ├── services/       # Atomic ledger, idempotency, fail-open locks, reconciliation
+│   ├── models/         # SQLAlchemy ORM models
+│   └── workers/        # Transactional webhook outbox, leased worker & Beat relay
+├── alembic/            # Schema-only database migrations (0001..0003)
+├── docs/               # Verified postmortem article
+├── tests/              # 82 tests on real PostgreSQL 16 + Redis 7 (94.22% coverage)
+└── locustfile.py       # Load testing (Profiles A: mixed, B: hotspot)
 ```
 
-## 🧪 Testing Standards
+## Testing Standards
 
 Every contribution must:
-- Pass the full test suite (`pytest tests/ --cov=app --cov-fail-under=90`)
-- Include tests for new logic (unit or integration)
-- Not break existing invariants (zero-sum balance, no overdraft, deadlock freedom)
+- Pass `ruff check app/ tests/ locustfile.py`
+- Pass `alembic upgrade head && alembic downgrade -1 && alembic upgrade head` on real Postgres
+- Pass the full test suite against real PostgreSQL 16 + Redis 7 (`--cov-fail-under=90`)
+- Never silently fall back to SQLite/`fakeredis` (opt-in only via `USE_SQLITE_TESTS=1`)
+- Keep all tests targeting a database name ending in `_test`
 
-## 🔐 Security Considerations
+## Security Considerations
 
-- All secrets must use environment variables (`.env.example` is reference only)
-- API keys use PBKDF2-HMAC-SHA256 (not plain SHA-256)
-- Webhook URLs require SSRF validation
-- Never commit `LOCAL_ENGINEERING_INCIDENTS_FULL.md` (local reference only)
+- Never commit `.env` or secrets.
+- `ADMIN_API_KEY` must be at least 32 non-whitespace characters; provisioning endpoints fail closed (`503` when misconfigured, `401` when unauthorized).
+- Webhook URLs enforce SSRF blocking by default (`ALLOW_PRIVATE_WEBHOOK_URLS=false`).
+- See [docs/what-my-ai-agent-called-complete.md](docs/what-my-ai-agent-called-complete.md) for the honest remediation write-up.
 
-## 📚 For Junior Engineers
+## Pull Request Process
 
-This project is designed as a learning reference for:
-- Building production-grade distributed ledgers
-- Understanding concurrency (deadlocks, idempotency, race conditions)
-- Security hardening (SSRF, CORS, cryptographic hashing)
-- Real-world incident documentation
-
-**How to learn from it:**
-1. Read `ENGINEERING_INCIDENTS_AND_LEARNINGS.md` — these are real bugs I solved
-2. Check `tests/test_coverage_boost.py` — shows how to cover edge cases
-3. Study `app/core/security.py` — PBKDF2 implementation for credential security
-4. Run `pytest` and observe which tests cover which invariants
-
-## 📝 Pull Request Process
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/your-feature`)
-3. Make your changes with clear commit messages
-4. Run full test suite with coverage
-5. Submit PR with:
-   - What changed and why
-   - Which incident/test pattern it relates to (if applicable)
-   - Verification that coverage remains ≥90%
-
-## 💬 Getting Help
-
-- For distributed ledger questions: Check `ENGINEERING_INCIDENTS_AND_LEARNINGS.md`
-- For architecture: Read `README.md` System Architecture section
-- For security patterns: Study `app/core/security.py`
-- For concurrency: Review `app/services/lock_service.py`
-
----
-
-*Built by Priyanshu Nawal (`pnnawal.1839@gmail.com`) as a junior engineer's flagship portfolio — demonstrating that you can build, break, fix, and document production-grade distributed systems.*
+1. Create a feature branch.
+2. Make small atomic commits (short 3–5 word commit messages).
+3. Run `ruff`, migration round-trip, and `pytest` on real Postgres + Redis.
+4. Open a PR summarizing what changed, why, and the verified output.

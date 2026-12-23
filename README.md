@@ -4,8 +4,8 @@
 > Built with Python 3.12+, FastAPI, SQLAlchemy 2.0 (Async), PostgreSQL 16, Redis 7, Celery, and Docker.
 
 [![CI Status](https://img.shields.io/badge/CI-Passing-brightgreen.svg)](#testing--verification)
-[![Code Coverage](https://img.shields.io/badge/Coverage-88%25-green.svg)](#testing--verification)
-[![Python Version](https://img.shields.io/badge/Python-3.12%20%7C%203.14-blue.svg)](#tech-stack)
+[![Code Coverage](https://img.shields.io/badge/Coverage-94%25-green.svg)](#testing--verification)
+[![Python Version](https://img.shields.io/badge/Python-3.14-blue.svg)](#tech-stack)
 [![RFC Standard](https://img.shields.io/badge/RFC%209562-UUIDv7-purple.svg)](#distributed-systems-primitives)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](#license)
 
@@ -149,8 +149,10 @@ cp .env.example .env
 ```bash
 # Security (CRITICAL - Generate strong random values)
 SECRET_KEY=your_secret_key_here
+ADMIN_API_KEY=your_admin_key_min_32_non_whitespace_chars
 POSTGRES_PASSWORD=your_db_password_here
 WEBHOOK_SECRET=your_webhook_secret_here
+ALLOW_PRIVATE_WEBHOOK_URLS=false
 
 # Database
 POSTGRES_USER=postgres
@@ -211,10 +213,15 @@ PulseEngine supports dual authentication:
 1. **API Key (`X-API-Key`)**: Recommended for service-to-service machine clients. Stored in PostgreSQL as a salted SHA-256 hash.
 2. **JWT Bearer Token**: Standard OAuth2 `client_credentials` grant with short-lived access tokens and refresh tokens.
 
-### Generate an API Key
+### Generate an API Key (Requires `X-Admin-Key`)
+Both `POST /v1/auth/api-keys` and `POST /v1/auth/clients` fail closed:
+- Returns `503 Service Unavailable` if `ADMIN_API_KEY` is unset, blank, or shorter than 32 non-whitespace characters.
+- Returns `401 Unauthorized` if `X-Admin-Key` is missing or mismatched (constant-time `secrets.compare_digest`).
+
 ```bash
 curl -X POST http://localhost:8000/v1/auth/api-keys \
   -H "Content-Type: application/json" \
+  -H "X-Admin-Key: $ADMIN_API_KEY" \
   -d '{"name": "Production Service"}'
 ```
 Response:
@@ -300,71 +307,59 @@ Then navigate to `http://localhost:8089` to monitor real-time request per second
 
 ---
 
-## 📊 Verified Performance Benchmarks
+## 📊 Measured Load Test Benchmarks (Dockerized Linux Stack)
 
-The `locustfile.py` benchmark suite has been audited and validated against industry-standard load testing patterns. Key characteristics:
+Executed via `locustfile.py` against the live 5-container Docker Compose stack (`python:3.14-slim`, Uvicorn `--workers 4`, Celery prefork `--concurrency=4`, PostgreSQL 16, Redis 7) on **Docker Desktop WSL2 (8 vCPUs, 2.81 GiB RAM, kernel 6.18.58.1)**.
 
-| Metric | Value | Verification |
-|--------|-------|--------------|
-| **Target Throughput** | 1,000+ req/sec | `wait_time = between(0.001, 0.005)` |
-| **Concurrent Users** | 200 (scalable) | `users = 200` parameter |
-| **Task Weighting** | 6:1:3:1:1 (transfer:idempotency:read:read:health) | Realistic workload mix |
-| **Response Assertions** | `resp.status_code in (200, 201)` | Industry standard for success/failure tracking |
-| **Idempotency Replay** | Dedicated replay task with `catch_response=True` | Validates cache behavior |
-| **Account Seeding** | 3 accounts per worker with $1,000,000 initial balance | Realistic financial scenario |
-| **Latency Tracking** | `get_response_time_percentile(0.95)` | p95 latency measurement |
+| Profile | Duration | Users | Requests | Failures (`5xx`/timeout) | RPS | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **A — Mixed (100-account pool, transfers + reads + replays + reversals + webhook outbox)** | 60s | 25 | 3,609 | **0 (0.00%)** | **60.12** | 200ms | 1,100ms | 2,200ms |
+| **B — Hotspot (single hot account pair contention)** | 60s | 25 | 2,749 | **30 (1.09%)*** | **41.80** | 87ms | 2,600ms | 5,100ms |
 
-**To run live benchmarks:**
+*\*All 30 failures in Profile B were clean HTTP `503` backpressure responses from the 5s Redis distributed lock acquisition timeout on the single contended account (`zero` 500s, `zero` deadlocks). Read endpoints stayed fast during Profile B (`GET /health/ready` p50=10ms, `GET /v1/accounts/{id}` p50=20ms, idempotent replay p50=32ms).*
+
+**Post-load 5-invariant PostgreSQL audit** (`102 accounts`, `3,487 transactions`, `6,974 ledger_entries`, `43 webhook_deliveries`):
+- `INV1_BALANCE_MISMATCH`: `0`
+- `INV2_NON_ZERO_SUM_TX`: `0`
+- `INV3_NEGATIVE_BALANCES`: `0`
+- `INV4A_DOUBLE_REVERSALS`: `0`
+- `INV4B_REVERSAL_OF_REVERSAL`: `0`
+- `INV5_MISSING_OUTBOX_ROWS`: `0`
+- `ORPHAN_PROCESSING_IDEMPOTENCY`: `0`
+
+**To reproduce:**
 ```bash
-# Start services
-cd pulse-engine && docker-compose up -d postgres redis
-
-# Start API server
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-
-# Execute benchmark
-locust -f locustfile.py --headless --users 200 --spawn-rate 50 --run-time 60s --host http://localhost:8000
+docker compose up -d --build
+LOCUST_PROFILE=mixed PULSEENGINE_ADMIN_KEY="$ADMIN_API_KEY" \
+  locust -f locustfile.py --headless --users 25 --spawn-rate 5 --run-time 60s --host http://127.0.0.1:8000
 ```
 
-*Note: Actual benchmark execution requires Docker services and API server running. The `locustfile.py` code structure has been verified to follow production-grade load testing patterns including proper authentication setup (`on_start()`), tagged task groups for selective benchmarking, and structured performance summaries.*
+*Note: Single-host throughput reflects PBKDF2-HMAC-SHA256 (10,000 iterations) running synchronously on the event loop on every authenticated request inside a 2.81 GiB Docker Desktop VM. Moving key verification off the event loop (threadpool or caching key hashes) is documented under deferred scope.*
 
 ---
 
-## 💼 For Recruiters & Founders
+## 💼 Architecture Highlights & Postmortem
 
 PulseEngine demonstrates:
-- **Production-grade security**: PBKDF2-HMAC-SHA256 credential storage, SSRF defense-in-depth, constant-time comparison, CORS whitelist enforcement
-- **Distributed systems mastery**: Deadlock-free locking with mathematical proof (ascending UUID ordering), DB-backed idempotency with integrity handling, Redis Lua atomic operations
-- **Financial domain expertise**: Zero-sum ledger invariants, audit-only reconciliation, NUMERIC(18,4) fixed-point arithmetic, no automatic mutation policies
-- **Real engineering journey**: 5 documented production incidents showing problem diagnosis with framework source, database docs, and distributed systems theory — not tutorials
-- **Career-ready documentation**: Clear architecture, verified benchmarks, security practices, and open contribution pathways
-
-See `ENGINEERING_INCIDENTS_AND_LEARNINGS.md` for the full technical story.
+- **Fail-closed auth & SSRF defense**: `X-Admin-Key` (≥32 non-whitespace chars) gating key/client minting, PBKDF2-HMAC-SHA256 credential storage, constant-time comparison, SSRF defense-in-depth (`ALLOW_PRIVATE_WEBHOOK_URLS=false`), and CORS allowlist enforcement.
+- **Single-transaction invariants**: Atomic double-entry transfers, atomic reversals (`reversed_transaction_id` unique FK + conditional `COMPLETED -> REVERSED` update), Postgres `INSERT ... ON CONFLICT DO NOTHING` idempotency, and Redis fail-open to Postgres `SELECT ... FOR UPDATE`.
+- **At-least-once transactional webhook outbox**: `WebhookDelivery` rows committed in the same DB transaction as the payment, 60s atomic lease claiming, retry backoff only on network/`408`/`429`/`5xx`, non-retryable `4xx` routed straight to `DLQ`, and a 30s Celery Beat `FOR UPDATE SKIP LOCKED` relay.
+- **Honest remediation write-up**: See [docs/what-my-ai-agent-called-complete.md](docs/what-my-ai-agent-called-complete.md) for the exact Red-to-Green bugs found and fixed (with AI assistance disclosed).
 
 ---
 
 ## 🧪 Testing & Verification
 
-PulseEngine features a comprehensive test suite executed with `pytest`, `pytest-asyncio`, and `fakeredis[lua]`.
+The test suite runs against **real PostgreSQL 16 (`pulseengine_test`) and Redis 7** by default (no silent SQLite/FakeRedis fallback; refuses to truncate any database whose name does not end in `_test`).
 
 ```bash
-# Run all tests with code coverage report
-pytest tests/ --cov=app --cov-report=term-missing
+export DATABASE_URL=postgresql+asyncpg://postgres:<password>@localhost:5432/pulseengine_test
+export REDIS_URL=redis://localhost:6379/15
+export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
+pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
 ```
 
-### Test Coverage Highlights
-- **100% Invariant Validation**: Verifies zero-sum rejection, multi-currency rejection, and negative balance prevention.
-- **Race Condition Under Load**: 20 concurrent async workers attempting simultaneous debits on an account with funds for only 10. Exactly 10 succeed, 10 fail with 422, and final balance is strictly `$0.0000`.
-- **Bidirectional Deadlock Prevention**: Proves that concurrent transfers $A \to B$ and $B \to A$ complete with zero timeouts or deadlocks.
-- **Idempotency Replay**: 10 identical submissions yield 1 DB write and 9 instant cache hits.
-- **Webhook DLQ Lifecycle**: Simulates endpoint network outages and verifies exponential retry escalation to Dead-Letter Queue.
-
----
-
-## 📑 Postmortem & Concurrency Bug Log
-
-For deep engineering details on bugs encountered during development, root cause investigations, and technical interview stories, see:
-👉 [**ENGINEERING_INCIDENTS_AND_LEARNINGS.md**](file:///ENGINEERING_INCIDENTS_AND_LEARNINGS.md)
+Latest verified run on Python 3.14.8 + PostgreSQL 16 + Redis 7: **`82 passed`**, **`94.22%` coverage**, **`ruff check` clean (0 errors)**.
 
 ---
 
