@@ -15,7 +15,7 @@ from app.core.redis import close_redis, get_redis
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Application lifecycle context: startup and shutdown logic."""
     setup_logging(debug=settings.DEBUG)
     logger.info("app_starting", app_name=settings.APP_NAME, env=settings.APP_ENV)

@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -29,7 +30,7 @@ from app.services.idempotency_service import (
     check_or_create_idempotency,
     complete_idempotency,
     compute_request_hash,
-    mark_idempotency_failed,
+    lookup_idempotency,
 )
 from app.services.lock_service import DistributedLock, acquire_account_locks
 
@@ -70,7 +71,7 @@ class TransactionNotFoundError(LedgerError):
 
 
 class TransactionAlreadyReversedError(LedgerError):
-    """Raised when attempting to reverse an already reversed or failed transaction."""
+    """Raised when attempting to reverse an already reversed, failed, or reversal transaction."""
     pass
 
 
@@ -87,16 +88,34 @@ def decode_cursor(cursor: str) -> uuid.UUID:
     return uuid.UUID(raw)
 
 
+def _best_effort_dispatch_webhooks(delivery_ids: list[str]) -> None:
+    """Post-commit best-effort enqueue to Celery; Beat outbox relay recovers any failures."""
+    if not delivery_ids:
+        return
+    from app.workers.tasks import dispatch_webhook
+
+    for d_id in delivery_ids:
+        try:
+            dispatch_webhook.delay(d_id)
+        except Exception as exc:
+            logger.warning("webhook_dispatch_enqueue_deferred", delivery_id=d_id, error=str(exc))
+
+
+def _is_postgres(session: AsyncSession) -> bool:
+    bind = session.get_bind()
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
 # ---------------------------------------------------------
 # Account Management Service
 # ---------------------------------------------------------
+
 
 async def create_account(
     session: AsyncSession,
     payload: AccountCreateSchema,
 ) -> AccountResponseSchema:
     """Create a new financial ledger account with 0 or initial positive balance."""
-    # Generate unique account number
     random_part = secrets.token_hex(6).upper()
     acc_num = f"ACC-{payload.currency.upper()}-{random_part}"
 
@@ -122,8 +141,7 @@ async def get_account(
 ) -> AccountResponseSchema:
     """Fetch an account by UUID."""
     stmt = select(Account).where(Account.id == account_id)
-    result = await session.execute(stmt)
-    account = result.scalar_one_or_none()
+    account = (await session.execute(stmt)).scalar_one_or_none()
     if not account:
         raise AccountNotFoundError(f"Account with ID '{account_id}' was not found.")
     return AccountResponseSchema.model_validate(account)
@@ -141,15 +159,12 @@ async def list_accounts(
         cursor_id = decode_cursor(cursor)
         stmt = stmt.where(Account.id < cursor_id)
 
-    result = await session.execute(stmt)
-    accounts = list(result.scalars().all())
+    accounts = list((await session.execute(stmt)).scalars().all())
 
     has_more = len(accounts) > limit
     items = accounts[:limit]
 
-    next_cursor = None
-    if has_more and items:
-        next_cursor = encode_cursor(items[-1].id)
+    next_cursor = encode_cursor(items[-1].id) if has_more and items else None
 
     return AccountListResponseSchema(
         items=[AccountResponseSchema.model_validate(a) for a in items],
@@ -164,8 +179,7 @@ async def close_account(
 ) -> AccountResponseSchema:
     """Soft-close an account. Audit trail is strictly preserved."""
     stmt = select(Account).where(Account.id == account_id)
-    result = await session.execute(stmt)
-    account = result.scalar_one_or_none()
+    account = (await session.execute(stmt)).scalar_one_or_none()
     if not account:
         raise AccountNotFoundError(f"Account with ID '{account_id}' was not found.")
 
@@ -195,15 +209,12 @@ async def list_account_ledger(
         cursor_id = decode_cursor(cursor)
         stmt = stmt.where(LedgerEntry.id < cursor_id)
 
-    result = await session.execute(stmt)
-    entries = list(result.scalars().all())
+    entries = list((await session.execute(stmt)).scalars().all())
 
     has_more = len(entries) > limit
     items = entries[:limit]
 
-    next_cursor = None
-    if has_more and items:
-        next_cursor = encode_cursor(items[-1].id)
+    next_cursor = encode_cursor(items[-1].id) if has_more and items else None
 
     return LedgerEntryListResponseSchema(
         items=[LedgerEntryResponseSchema.model_validate(e) for e in items],
@@ -213,8 +224,159 @@ async def list_account_ledger(
 
 
 # ---------------------------------------------------------
-# Double-Entry Transaction Service
+# Internal Single-Transaction Posting Core
 # ---------------------------------------------------------
+
+
+async def _validate_and_apply_entries(
+    session: AsyncSession,
+    payload: TransactionCreateSchema,
+    *,
+    reversed_transaction_id: uuid.UUID | None = None,
+    outbox_event_type: str = "transaction.completed",
+) -> tuple[TransactionResponseSchema, list[str]]:
+    """
+    Executes inside caller's active Postgres transaction (no Redis/network I/O):
+    1. Lock involved accounts in strict ASC UUID order (FOR UPDATE on Postgres).
+    2. Validate active status, matching currency, zero-sum, non-negative balances.
+    3. Insert Transaction, LedgerEntry rows, update Account balances.
+    4. If reversing, conditionally transition original tx COMPLETED -> REVERSED.
+    5. Complete idempotency record and insert webhook outbox rows BEFORE commit.
+    """
+    account_ids = [entry.account_id for entry in payload.entries]
+
+    stmt = select(Account).where(Account.id.in_(account_ids)).order_by(Account.id.asc())
+    if _is_postgres(session):
+        stmt = stmt.with_for_update()
+
+    accounts_list = list((await session.execute(stmt)).scalars().all())
+    accounts_by_id = {acc.id: acc for acc in accounts_list}
+
+    for a_id in account_ids:
+        if a_id not in accounts_by_id:
+            raise AccountNotFoundError(f"Account ID '{a_id}' does not exist.")
+
+    for acc in accounts_by_id.values():
+        if acc.status != AccountStatus.ACTIVE:
+            raise AccountClosedError(
+                f"Account '{acc.account_number}' is {acc.status.value}; transactions are prohibited."
+            )
+
+    currencies = {acc.currency for acc in accounts_by_id.values()}
+    if len(currencies) > 1:
+        raise CurrencyMismatchError(
+            f"Cross-currency transaction rejected. Involved currencies: {currencies}"
+        )
+
+    total_sum = sum((entry.amount for entry in payload.entries), Decimal("0.0000"))
+    if total_sum != Decimal("0.0000"):
+        raise DoubleEntryInvariantError(
+            f"Double-entry violation: entry sum equals {total_sum}, required 0.0000"
+        )
+
+    deltas: dict[uuid.UUID, Decimal] = {}
+    for entry in payload.entries:
+        deltas[entry.account_id] = deltas.get(entry.account_id, Decimal("0.0000")) + entry.amount
+
+    for a_id, delta in deltas.items():
+        acc = accounts_by_id[a_id]
+        if acc.balance + delta < Decimal("0.0000"):
+            raise InsufficientFundsError(
+                f"Account '{acc.account_number}' has insufficient funds. Balance: {acc.balance}, Debit: {-delta}"
+            )
+
+    tx = Transaction(
+        idempotency_key=payload.idempotency_key,
+        description=payload.description,
+        status=TransactionStatus.COMPLETED,
+        reversed_transaction_id=reversed_transaction_id,
+        metadata_=payload.metadata,
+    )
+    session.add(tx)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        if reversed_transaction_id is not None and "reversed_transaction_id" in str(exc).lower():
+            raise TransactionAlreadyReversedError(
+                f"Transaction '{reversed_transaction_id}' has already been reversed."
+            ) from exc
+        raise
+
+    if reversed_transaction_id is not None:
+        upd = await session.execute(
+            update(Transaction)
+            .where(
+                Transaction.id == reversed_transaction_id,
+                Transaction.status == TransactionStatus.COMPLETED,
+            )
+            .values(status=TransactionStatus.REVERSED)
+        )
+        if upd.rowcount != 1:
+            raise TransactionAlreadyReversedError(
+                f"Transaction '{reversed_transaction_id}' has already been reversed."
+            )
+
+    created_entries: list[LedgerEntry] = []
+    running_balances: dict[uuid.UUID, Decimal] = {acc.id: acc.balance for acc in accounts_by_id.values()}
+
+    for entry_data in payload.entries:
+        current_bal = running_balances[entry_data.account_id]
+        new_bal = current_bal + entry_data.amount
+        if new_bal < Decimal("0.0000"):
+            raise InsufficientFundsError(
+                f"Account '{accounts_by_id[entry_data.account_id].account_number}' balance cannot dip below zero during transaction execution."
+            )
+        running_balances[entry_data.account_id] = new_bal
+
+        entry = LedgerEntry(
+            transaction_id=tx.id,
+            account_id=entry_data.account_id,
+            amount=entry_data.amount,
+            entry_type=entry_data.entry_type,
+            running_balance=new_bal,
+        )
+        session.add(entry)
+        created_entries.append(entry)
+
+    await session.flush()
+
+    for a_id, final_bal in running_balances.items():
+        accounts_by_id[a_id].balance = final_bal
+
+    response_schema = TransactionResponseSchema(
+        id=tx.id,
+        idempotency_key=tx.idempotency_key,
+        description=tx.description,
+        status=tx.status,
+        metadata=tx.metadata_,
+        created_at=tx.created_at or datetime.now(UTC),
+        entries=[LedgerEntryResponseSchema.model_validate(e) for e in created_entries],
+    )
+
+    await complete_idempotency(
+        session=session,
+        idempotency_key=payload.idempotency_key,
+        status_code=200,
+        response_body=response_schema.model_dump(mode="json"),
+    )
+
+    # Transactional Outbox: write PENDING webhook delivery rows inside this exact same commit
+    from app.workers.tasks import enqueue_webhook_deliveries
+
+    delivery_ids = await enqueue_webhook_deliveries(
+        session=session,
+        transaction_id=tx.id,
+        account_ids=account_ids,
+        event_type=outbox_event_type,
+    )
+
+    return response_schema, delivery_ids
+
+
+# ---------------------------------------------------------
+# Public Double-Entry Transaction Service
+# ---------------------------------------------------------
+
 
 async def post_transaction(
     session: AsyncSession,
@@ -222,171 +384,57 @@ async def post_transaction(
     payload: TransactionCreateSchema,
 ) -> tuple[TransactionResponseSchema, bool]:
     """
-    Executes a strict double-entry ledger transaction:
-    1. Idempotency verification and lock.
-    2. Redis distributed lock acquisition in ASCENDING account UUID order.
-    3. Multi-currency and account status validation.
-    4. Balance check and non-negative invariant validation.
-    5. Atomic row updates with optimistic concurrency check.
-    6. Double-entry entries insertion with running balance snapshots.
-    7. Celery webhook trigger dispatch.
-    Returns (TransactionResponseSchema, was_cached).
+    Executes an atomic double-entry transaction:
+    1. Acquire Redis locks in ASC account UUID order BEFORE opening any DB write transaction.
+    2. In ONE single Postgres transaction: claim idempotency (ON CONFLICT DO NOTHING),
+       lock accounts ASC FOR UPDATE, write ledger entries & balance snapshots,
+       complete idempotency, and enqueue webhook outbox rows.
+    3. Commit once (all-or-nothing), then best-effort dispatch Celery webhook tasks.
     """
     request_hash = compute_request_hash(payload.model_dump(mode="json"))
-
-    # Step 1: Idempotency Check
-    record, is_cached = await check_or_create_idempotency(
-        session=session,
-        idempotency_key=payload.idempotency_key,
-        request_hash=request_hash,
-    )
-    if is_cached and record.response_body:
-        return TransactionResponseSchema.model_validate(record.response_body), True
-
     account_ids = [entry.account_id for entry in payload.entries]
+
     if len(set(account_ids)) < 2:
         raise DoubleEntryInvariantError(
             "Transaction must involve at least two distinct accounts to preserve double-entry integrity."
         )
 
-    try:
-        # Step 2: Acquire Distributed Locks in Ascending Order
-        async with acquire_account_locks(redis, account_ids):
-            # Step 3: Fetch all involved accounts with row locking in ascending UUID order (Vibe Block 07)
-            dialect_name = session.bind.dialect.name if session.bind else ""
-            stmt = select(Account).where(Account.id.in_(account_ids)).order_by(Account.id)
-            if dialect_name == "postgresql":
-                stmt = stmt.with_for_update()
+    # Pre-check cached idempotency before acquiring Redis locks (read-only)
+    cached = await lookup_idempotency(session, payload.idempotency_key, request_hash)
+    cached_body = cached.response_body if cached is not None else None
+    await session.rollback()
+    if cached_body:
+        return TransactionResponseSchema.model_validate(cached_body), True
 
-            result = await session.execute(stmt)
-            accounts_list = list(result.scalars().all())
-            accounts_by_id = {acc.id: acc for acc in accounts_list}
-
-            # Verify all accounts exist
-            for a_id in account_ids:
-                if a_id not in accounts_by_id:
-                    raise AccountNotFoundError(f"Account ID '{a_id}' does not exist.")
-
-            # Verify all accounts are active
-            for acc in accounts_by_id.values():
-                if acc.status != AccountStatus.ACTIVE:
-                    raise AccountClosedError(
-                        f"Account '{acc.account_number}' is {acc.status.value}; transactions are prohibited."
-                    )
-
-            # Verify multi-currency integrity: all accounts must share the same currency
-            currencies = {acc.currency for acc in accounts_by_id.values()}
-            if len(currencies) > 1:
-                raise CurrencyMismatchError(
-                    f"Cross-currency transaction rejected. Involved currencies: {currencies}"
-                )
-
-            # Step 4: Verify Double-Entry Invariant (sum == 0)
-            total_sum = sum((entry.amount for entry in payload.entries), Decimal("0.0000"))
-            if total_sum != Decimal("0.0000"):
-                raise DoubleEntryInvariantError(
-                    f"Double-entry violation: entry sum equals {total_sum}, required 0.0000"
-                )
-
-            # Step 5: Check Debits & Calculate New Balances
-            deltas: dict[uuid.UUID, Decimal] = {}
-            for entry in payload.entries:
-                deltas[entry.account_id] = deltas.get(entry.account_id, Decimal("0.0000")) + entry.amount
-
-            for a_id, delta in deltas.items():
-                acc = accounts_by_id[a_id]
-                new_bal = acc.balance + delta
-                if new_bal < Decimal("0.0000"):
-                    raise InsufficientFundsError(
-                        f"Account '{acc.account_number}' has insufficient funds. Balance: {acc.balance}, Debit: {-delta}"
-                    )
-
-            # Step 6: Create Transaction and Ledger Entries with Running Balances
-            tx = Transaction(
-                idempotency_key=payload.idempotency_key,
-                description=payload.description,
-                status=TransactionStatus.COMPLETED,
-                metadata_=payload.metadata,
-            )
-            session.add(tx)
-            await session.flush()
-
-            created_entries: list[LedgerEntry] = []
-            running_balances: dict[uuid.UUID, Decimal] = {acc.id: acc.balance for acc in accounts_by_id.values()}
-
-            for entry_data in payload.entries:
-                current_bal = running_balances[entry_data.account_id]
-                new_bal = current_bal + entry_data.amount
-                if new_bal < Decimal("0.0000"):
-                    raise InsufficientFundsError(
-                        f"Account '{accounts_by_id[entry_data.account_id].account_number}' balance cannot dip below zero during transaction execution."
-                    )
-                running_balances[entry_data.account_id] = new_bal
-
-                entry = LedgerEntry(
-                    transaction_id=tx.id,
-                    account_id=entry_data.account_id,
-                    amount=entry_data.amount,
-                    entry_type=entry_data.entry_type,
-                    running_balance=new_bal,
-                )
-                session.add(entry)
-                created_entries.append(entry)
-
-            # Flush to database so entry.id and entry.created_at are generated
-            await session.flush()
-
-            # Update Account snapshot balances (version is automatically managed via version_id_col for OCC)
-            for a_id, final_bal in running_balances.items():
-                acc = accounts_by_id[a_id]
-                acc.balance = final_bal
-
-            # Prepare response object
-            response_schema = TransactionResponseSchema(
-                id=tx.id,
-                idempotency_key=tx.idempotency_key,
-                description=tx.description,
-                status=tx.status,
-                metadata=tx.metadata_,
-                created_at=tx.created_at or datetime.now(UTC),
-                entries=[LedgerEntryResponseSchema.model_validate(e) for e in created_entries],
-            )
-
-            # Save to idempotency store
-            await complete_idempotency(
+    # Acquire distributed locks BEFORE opening any Postgres write lock/transaction
+    async with acquire_account_locks(redis, account_ids):
+        try:
+            record, is_cached = await check_or_create_idempotency(
                 session=session,
                 idempotency_key=payload.idempotency_key,
-                status_code=200,
-                response_body=response_schema.model_dump(mode="json"),
+                request_hash=request_hash,
             )
+            if is_cached and record.response_body:
+                cached_resp = TransactionResponseSchema.model_validate(record.response_body)
+                await session.rollback()
+                return cached_resp, True
 
-            await session.commit()
-            logger.info("transaction_completed", transaction_id=str(tx.id), idempotency_key=tx.idempotency_key)
+            response_schema, delivery_ids = await _validate_and_apply_entries(
+                session=session,
+                payload=payload,
+                outbox_event_type="transaction.completed",
+            )
+        except Exception:
+            await session.rollback()
+            raise
 
-            # Trigger async webhooks post-commit
-            try:
-                from app.workers.tasks import (
-                    _trigger_webhooks_for_transaction_async,
-                    dispatch_webhook,
-                )
-                delivery_ids = await _trigger_webhooks_for_transaction_async(
-                    str(tx.id), [str(aid) for aid in account_ids], "transaction.completed", session=session
-                )
-                for d_id in delivery_ids:
-                    try:
-                        dispatch_webhook.delay(d_id)
-                    except Exception:
-                        pass
-            except Exception as w_exc:
-                logger.warning("webhook_dispatch_skipped", error=str(w_exc))
-
-            return response_schema, False
-
-    except Exception as exc:
-        await session.rollback()
-        await mark_idempotency_failed(session, payload.idempotency_key)
+        # Single atomic commit OUTSIDE the rollback handler so post-commit errors never
+        # attempt rollback on an already-committed session.
         await session.commit()
-        raise exc
+
+    logger.info("transaction_completed", transaction_id=str(response_schema.id), idempotency_key=payload.idempotency_key)
+    _best_effort_dispatch_webhooks(delivery_ids)
+    return response_schema, False
 
 
 async def get_transaction(
@@ -399,8 +447,7 @@ async def get_transaction(
         .options(selectinload(Transaction.entries))
         .where(Transaction.id == transaction_id)
     )
-    result = await session.execute(stmt)
-    tx = result.scalar_one_or_none()
+    tx = (await session.execute(stmt)).scalar_one_or_none()
     if not tx:
         raise TransactionNotFoundError(f"Transaction ID '{transaction_id}' was not found.")
 
@@ -432,15 +479,11 @@ async def list_transactions(
         cursor_id = decode_cursor(cursor)
         stmt = stmt.where(Transaction.id < cursor_id)
 
-    result = await session.execute(stmt)
-    txs = list(result.scalars().all())
+    txs = list((await session.execute(stmt)).scalars().all())
 
     has_more = len(txs) > limit
     items = txs[:limit]
-
-    next_cursor = None
-    if has_more and items:
-        next_cursor = encode_cursor(items[-1].id)
+    next_cursor = encode_cursor(items[-1].id) if has_more and items else None
 
     return TransactionListResponseSchema(
         items=[
@@ -467,68 +510,135 @@ async def reverse_transaction(
     idempotency_key: str | None = None,
 ) -> TransactionResponseSchema:
     """
-    Reverse a completed transaction by generating an exact equal and opposite mirror transaction.
-    Guarded by a distributed lock on the transaction ID to eliminate concurrent double-reversals.
+    Atomically reverse a completed transaction in ONE single DB transaction:
+    - Explicit client Idempotency-Key replays 200 on matching request_hash (409 on mismatch).
+    - Keyless or different-key duplicate reversals always return 409 Conflict.
+    - Reversing a reversal (reversed_transaction_id IS NOT NULL) returns 409 Conflict.
+    - Recipient lacking funds to return returns 422 Unprocessable Content.
+    - Redis locks are acquired ONLY while no Postgres lock is held (fail-open to Postgres).
     """
+    reversal_request_hash = compute_request_hash({"original_transaction_id": str(transaction_id)})
+
+    # 1. Explicit Idempotency-Key read-only replay/mismatch check BEFORE any locks
+    if idempotency_key:
+        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+        cached_body = cached.response_body if cached is not None else None
+        await session.rollback()
+        if cached_body:
+            return TransactionResponseSchema.model_validate(cached_body)
+
+    # 2. Unlocked read to discover account IDs and fail fast before acquiring Redis locks
+    peek_stmt = (
+        select(Transaction)
+        .options(selectinload(Transaction.entries))
+        .where(Transaction.id == transaction_id)
+    )
+    peek_tx = (await session.execute(peek_stmt)).scalar_one_or_none()
+    if peek_tx is None:
+        await session.rollback()
+        raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
+    account_ids = [entry.account_id for entry in peek_tx.entries]
+    peek_is_reversal = peek_tx.reversed_transaction_id is not None
+    peek_status = peek_tx.status
+    await session.rollback()  # Guarantee zero open Postgres locks while waiting on Redis
+
+    if peek_is_reversal:
+        raise TransactionAlreadyReversedError(
+            f"Transaction '{transaction_id}' is itself a reversal and cannot be reversed."
+        )
+    if peek_status != TransactionStatus.COMPLETED:
+        raise TransactionAlreadyReversedError(
+            f"Transaction '{transaction_id}' cannot be reversed (status={peek_status.value})."
+        )
+
+    # 3. Acquire Redis locks (fail-open to Postgres row locks if Redis is down)
     async with DistributedLock(redis, f"reversal:{transaction_id}"):
-        stmt = (
-            select(Transaction)
-            .options(selectinload(Transaction.entries))
-            .where(Transaction.id == transaction_id)
-        )
-        result = await session.execute(stmt)
-        original_tx = result.scalar_one_or_none()
-
-        if not original_tx:
-            raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
-
-        if original_tx.status == TransactionStatus.REVERSED:
-            raise TransactionAlreadyReversedError(f"Transaction '{transaction_id}' has already been reversed.")
-
-        if original_tx.status != TransactionStatus.COMPLETED:
-            raise TransactionAlreadyReversedError(
-                f"Cannot reverse transaction '{transaction_id}' with status {original_tx.status.value}."
-            )
-
-        # Invert all entries to construct mirror transaction
-        reversal_entries: list[EntryCreateSchema] = []
-        for entry in original_tx.entries:
-            inverted_amount = -entry.amount
-            inverted_type = "CREDIT" if inverted_amount > Decimal("0") else "DEBIT"
-            reversal_entries.append(
-                EntryCreateSchema(
-                    account_id=entry.account_id,
-                    amount=inverted_amount,
-                    entry_type=inverted_type,
+        async with acquire_account_locks(redis, account_ids):
+            try:
+                # 4. Single Postgres tx: lock original_tx FOR UPDATE FIRST, then accounts ASC
+                lock_stmt = (
+                    select(Transaction)
+                    .options(selectinload(Transaction.entries))
+                    .where(Transaction.id == transaction_id)
+                    .execution_options(populate_existing=True)
                 )
-            )
+                if _is_postgres(session):
+                    lock_stmt = lock_stmt.with_for_update()
 
-        rev_key = idempotency_key or f"rev_{original_tx.id}_{secrets.token_hex(4)}"
-        reversal_payload = TransactionCreateSchema(
-            idempotency_key=rev_key,
-            description=f"Reversal of Transaction {original_tx.id}",
-            entries=reversal_entries,
-            metadata={"original_transaction_id": str(original_tx.id)},
-        )
+                original_tx = (await session.execute(lock_stmt)).scalar_one_or_none()
+                if not original_tx:
+                    raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
+                # Check explicit caller idempotency key FIRST under the row lock so a concurrent
+                # same-key retry replays 200 (and mismatched key returns 409) before status=REVERSED.
+                if idempotency_key:
+                    replayed = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+                    if replayed is not None and replayed.response_body:
+                        replayed_resp = TransactionResponseSchema.model_validate(replayed.response_body)
+                        await session.rollback()
+                        return replayed_resp
 
-        reversal_resp, _ = await post_transaction(
-            session=session,
-            redis=redis,
-            payload=reversal_payload,
-        )
+                if original_tx.reversed_transaction_id is not None:
+                    raise TransactionAlreadyReversedError(
+                        f"Transaction '{transaction_id}' is itself a reversal and cannot be reversed."
+                    )
+                if original_tx.status == TransactionStatus.REVERSED:
+                    raise TransactionAlreadyReversedError(
+                        f"Transaction '{transaction_id}' has already been reversed."
+                    )
+                if original_tx.status != TransactionStatus.COMPLETED:
+                    raise TransactionAlreadyReversedError(
+                        f"Cannot reverse transaction '{transaction_id}' with status {original_tx.status.value}."
+                    )
 
-        # Re-fetch and mark original transaction as REVERSED
-        stmt = select(Transaction).where(Transaction.id == transaction_id)
-        result = await session.execute(stmt)
-        tx_to_update = result.scalar_one_or_none()
-        if tx_to_update:
-            tx_to_update.status = TransactionStatus.REVERSED
+                # Explicit caller key enables replay; keyless attempts get unique keys so
+                # duplicate keyless retries ALWAYS return 409 instead of replaying 200.
+                effective_key = idempotency_key or f"rev:{transaction_id}:{uuid.uuid4().hex}"
+                record, is_cached = await check_or_create_idempotency(
+                    session=session,
+                    idempotency_key=effective_key,
+                    request_hash=reversal_request_hash,
+                )
+                if is_cached and record.response_body:
+                    cached_rev_resp = TransactionResponseSchema.model_validate(record.response_body)
+                    await session.rollback()
+                    return cached_rev_resp
+
+                reversal_entries: list[EntryCreateSchema] = []
+                for entry in original_tx.entries:
+                    inverted_amount = -entry.amount
+                    inverted_type = "CREDIT" if inverted_amount > Decimal("0") else "DEBIT"
+                    reversal_entries.append(
+                        EntryCreateSchema(
+                            account_id=entry.account_id,
+                            amount=inverted_amount,
+                            entry_type=inverted_type,
+                        )
+                    )
+
+                reversal_payload = TransactionCreateSchema(
+                    idempotency_key=effective_key,
+                    description=f"Reversal of Transaction {original_tx.id}",
+                    entries=reversal_entries,
+                    metadata={"original_transaction_id": str(original_tx.id)},
+                )
+
+                reversal_resp, delivery_ids = await _validate_and_apply_entries(
+                    session=session,
+                    payload=reversal_payload,
+                    reversed_transaction_id=original_tx.id,
+                    outbox_event_type="transaction.reversed",
+                )
+            except Exception:
+                await session.rollback()
+                raise
+
+            # Single atomic commit outside rollback handler
             await session.commit()
 
-        logger.info(
-            "transaction_reversed",
-            original_transaction_id=str(transaction_id),
-            reversal_id=str(reversal_resp.id),
-        )
-
-        return reversal_resp
+    logger.info(
+        "transaction_reversed",
+        original_transaction_id=str(transaction_id),
+        reversal_id=str(reversal_resp.id),
+    )
+    _best_effort_dispatch_webhooks(delivery_ids)
+    return reversal_resp

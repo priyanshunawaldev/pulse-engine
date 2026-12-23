@@ -36,7 +36,7 @@ async_session_factory = async_sessionmaker(
 )
 
 
-async def get_db() -> AsyncGenerator[AsyncSession, None]:
+async def get_db() -> AsyncGenerator[AsyncSession]:
     """FastAPI dependency for obtaining an async database session."""
     async with async_session_factory() as session:
         try:

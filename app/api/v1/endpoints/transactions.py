@@ -114,11 +114,11 @@ async def reverse_existing_transaction(
         )
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    except (TransactionAlreadyReversedError, AccountClosedError, IdempotencyConflictError) as exc:
+    except (TransactionAlreadyReversedError, AccountClosedError, IdempotencyConflictError, IdempotencyPayloadMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except StaleDataError:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="CONCURRENT_VERSION_CONFLICT")
-    except (InsufficientFundsError, CurrencyMismatchError, DoubleEntryInvariantError, IdempotencyPayloadMismatchError) as exc:
+    except (InsufficientFundsError, CurrencyMismatchError, DoubleEntryInvariantError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
     except LockAcquisitionError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
