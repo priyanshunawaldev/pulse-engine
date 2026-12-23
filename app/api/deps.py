@@ -1,19 +1,25 @@
 import secrets
 from typing import Annotated, Any
 
-from fastapi import Depends, Header, HTTPException, Security, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import Depends, HTTPException, Security, status
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.logging import logger
 from app.core.redis import get_redis_dep
 from app.core.security import check_rate_limit, decode_token, hash_api_key
 from app.models.auth import APIKeyRecord
 
+MIN_ADMIN_KEY_LENGTH = 32
+
 bearer_scheme = HTTPBearer(auto_error=False)
+api_key_header_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
+admin_api_key_scheme = APIKeyHeader(name="X-Admin-Key", auto_error=False)
 
 
 class AuthContext:
@@ -28,8 +34,31 @@ class AuthContext:
         self.details = details or {}
 
 
+def require_admin_key(
+    x_admin_key: Annotated[str | None, Security(admin_api_key_scheme)] = None,
+) -> None:
+    """
+    Fail-closed admin authentication for credential provisioning endpoints.
+    Requires ADMIN_API_KEY configured with at least 32 non-whitespace characters.
+    No fallback to standard API keys or JWT bearer tokens.
+    """
+    configured = settings.ADMIN_API_KEY
+    if not configured or len("".join(configured.split())) < MIN_ADMIN_KEY_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin provisioning is disabled: ADMIN_API_KEY is missing or shorter than 32 characters.",
+        )
+
+    if not x_admin_key or not secrets.compare_digest(x_admin_key, configured):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid admin credentials.",
+            headers={"WWW-Authenticate": "X-Admin-Key"},
+        )
+
+
 async def get_current_auth(
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+    x_api_key: Annotated[str | None, Security(api_key_header_scheme)] = None,
     bearer_creds: Annotated[HTTPAuthorizationCredentials | None, Security(bearer_scheme)] = None,
     session: AsyncSession = Depends(get_db),
     redis: Redis = Depends(get_redis_dep),
@@ -38,7 +67,7 @@ async def get_current_auth(
     Dual Authentication dependency:
     Accepts either machine-to-machine API Key ('X-API-Key')
     or human/application JWT Bearer ('Authorization: Bearer ...').
-    Applies per-principal Redis token bucket rate limiting.
+    Applies per-principal Redis token bucket rate limiting (fails open with warning if Redis is unreachable).
     """
     auth_ctx: AuthContext | None = None
 
@@ -83,13 +112,21 @@ async def get_current_auth(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 3. Apply Redis Token Bucket Rate Limiting
-    is_allowed, remaining = await check_rate_limit(
-        redis=redis,
-        identifier=auth_ctx.identifier,
-        capacity=settings.RATE_LIMIT_REQUESTS,
-        refill_rate=settings.RATE_LIMIT_REQUESTS / settings.RATE_LIMIT_WINDOW_SECONDS,
-    )
+    # 3. Apply Redis Token Bucket Rate Limiting (fail open on Redis outage with structured warning)
+    try:
+        is_allowed, remaining = await check_rate_limit(
+            redis=redis,
+            identifier=auth_ctx.identifier,
+            capacity=settings.RATE_LIMIT_REQUESTS,
+            refill_rate=settings.RATE_LIMIT_REQUESTS / settings.RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except (RedisError, OSError) as exc:
+        logger.warning(
+            "redis_rate_limit_fail_open",
+            identifier=auth_ctx.identifier,
+            error=str(exc),
+        )
+        return auth_ctx
 
     if not is_allowed:
         raise HTTPException(

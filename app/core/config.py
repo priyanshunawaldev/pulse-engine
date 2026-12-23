@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"  # development | production | testing
     DEBUG: bool = False
     SECRET_KEY: str = "dev_secret_key_change_in_production_0123456789abcdef"
+    ADMIN_API_KEY: str | None = None
     API_KEY_HEADER: str = "X-API-Key"
 
     # CORS
@@ -47,6 +48,7 @@ class Settings(BaseSettings):
     WEBHOOK_SECRET: str = "default_webhook_signing_secret_dev"
     WEBHOOK_MAX_RETRIES: int = 3
     WEBHOOK_RETRY_BACKOFF: list[int] = [5, 30, 120]  # seconds
+    ALLOW_PRIVATE_WEBHOOK_URLS: bool = False
 
 
 @lru_cache

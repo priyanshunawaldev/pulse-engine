@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import require_admin_key
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
@@ -103,6 +104,7 @@ async def refresh_access_token(
 async def generate_api_key(
     payload: APIKeyCreateSchema,
     session: AsyncSession = Depends(get_db),
+    _: None = Depends(require_admin_key),
 ) -> APIKeyResponseSchema:
     """Generate a new API key. Raw key is returned once; subsequent lookups use SHA-256 hash."""
     raw_key = f"pk_live_{secrets.token_urlsafe(32)}"
@@ -129,6 +131,7 @@ async def generate_api_key(
 async def register_client(
     payload: ClientCreateSchema,
     session: AsyncSession = Depends(get_db),
+    _: None = Depends(require_admin_key),
 ) -> ClientCreateResponseSchema:
     """Register a new OAuth client for client_credentials JWT authentication."""
     client_id = f"client_{secrets.token_hex(8)}"
