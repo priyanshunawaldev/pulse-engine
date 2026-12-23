@@ -20,7 +20,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgrespassword
-          POSTGRES_DB: pulseengine
+          POSTGRES_DB: pulseengine_test
         ports:
           - 5432:5432
         options: >-
@@ -43,10 +43,10 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v5
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: "pip"
 
       - name: Install Dependencies
@@ -58,12 +58,23 @@ jobs:
         run: |
           ruff check app/ tests/ locustfile.py
 
+      - name: Run Migration Round-Trip
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@localhost:5432/pulseengine_test
+          SECRET_KEY: test_secret_key_ci_only_pulseengine
+          ADMIN_API_KEY: test_admin_key_ci_only_pulseengine_0123456789abcdef
+        run: |
+          alembic upgrade head
+          alembic downgrade -1
+          alembic upgrade head
+
       - name: Run Pytest Suite with 90%+ Coverage
         env:
-          DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@localhost:5432/pulseengine
+          DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@localhost:5432/pulseengine_test
           REDIS_URL: redis://localhost:6379/0
           CELERY_BROKER_URL: redis://localhost:6379/1
           CELERY_RESULT_BACKEND: redis://localhost:6379/2
           SECRET_KEY: test_secret_key_ci_only_pulseengine
+          ADMIN_API_KEY: test_admin_key_ci_only_pulseengine_0123456789abcdef
         run: |
           pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
