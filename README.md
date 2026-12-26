@@ -72,7 +72,7 @@ flowchart LR
 ## Security & Access
 
 - **Admin-gated setup:** Creating API keys (`POST /v1/auth/api-keys`) or OAuth clients (`POST /v1/auth/clients`) requires `X-Admin-Key`. If `ADMIN_API_KEY` is missing or shorter than 32 non-whitespace characters, those endpoints return `503`. Missing or wrong keys return `401`.
-- **Two login styles for machines, optional Clerk login for humans:** Use `X-API-Key` or JWT Bearer tokens (`POST /v1/auth/token`) for backend services. Credentials are stored using `PBKDF2-HMAC-SHA256` (10,000 iterations) with a dedicated `CREDENTIAL_HASH_SECRET` and constant-time checks. Optional Clerk RS256 config enables tenant-scoped access to the web console (`/app/*`).
+- **Two login styles for machines, optional Clerk login for humans:** Use `X-API-Key` or JWT Bearer tokens (`POST /v1/auth/token`) for backend services. High-entropy API keys are stored using versioned keyed `HMAC-SHA256` (`hmac_sha256$<hex>`) with `CREDENTIAL_HASH_SECRET` (optional legacy PBKDF2 fallback runs off the event loop via `ALLOW_LEGACY_API_KEY_HASHES`). OAuth client secrets use salted `PBKDF2-HMAC-SHA256` (10,000 iterations). All checks use constant-time comparison, and optional Clerk RS256 config enables tenant-scoped access to the web console (`/app/*`).
 - **Rate limiting:** Atomic Redis token bucket — default `1000` requests per `60s` for API traffic and `20` per `60s` on auth token endpoints (fails open with warning logs if Redis is unreachable).
 - **SSRF protection:** Webhook URLs pointing to private/internal IP ranges are blocked by default (`ALLOW_PRIVATE_WEBHOOK_URLS=false`).
 
@@ -121,14 +121,16 @@ Full interactive schemas are at `http://localhost:8000/docs` when the server is 
 
 Tested with `locustfile.py` against the Docker Compose stack (PostgreSQL 16, Redis 7, Uvicorn `--workers 4`, Celery `--concurrency=4`) on Docker Desktop WSL2 (8 vCPUs, 2.81 GiB RAM).
 
-| Test profile | Duration | Users | Requests | Failures | RPS | p50 | p95 | p99 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Mixed** (100 accounts, transfers, reads, replays, reversals, webhooks) | 60s | 25 | 3,609 | **0 (0.00%)** | **60.12** | 200ms | 1,100ms | 2,200ms |
-| **Hotspot** (one heavily contested account pair) | 60s | 25 | 2,749 | **30 (1.09%)*** | **41.80** | 87ms | 2,600ms | 5,100ms |
+| Test profile | Commit | Duration | Users | Requests | Failures | RPS | p50 | p95 | p99 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Mixed** (before: PBKDF2 + 20/10 pool) | `fb44f31` | 60s | 25 | 2,812 | 1 (0.04%) | 47.77 | 240ms | 1,300ms | 2,200ms |
+| **Mixed** (after: HMAC + 10/5 pool) | `12ec74d` | 60s | 25 | 5,113 | **0 (0.00%)** | **87.67** | **160ms** | **630ms** | **1,100ms** |
+| **Hotspot** (before: PBKDF2 + 20/10 pool) | `fb44f31` | 60s | 25 | 2,192 | 26 (1.19%)* | 37.09 | 120ms | 2,900ms | 5,100ms |
+| **Hotspot** (after: HMAC + 10/5 pool) | `12ec74d` | 60s | 25 | 1,690 | 37 (2.19%)* | 28.85 | 140ms | 4,000ms | 5,100ms |
 
-*\*All 30 failures in the hotspot run were clean `503` backpressure responses from the 5-second lock timeout — zero `500` errors and zero deadlocks.*
+*\*All failures in both hotspot runs were clean `503` backpressure responses from the 5-second distributed lock timeout — zero `500` errors and zero deadlocks. Moving high-entropy API keys from synchronous PBKDF2 to keyed HMAC-SHA256 nearly doubled mixed-pool throughput (+83.5% RPS) and cut p95/p99 latency in half; a single contested account pair remains bounded by lock serialization.*
 
-After the load test, a full PostgreSQL check across `102` accounts, `3,487` transactions, `6,974` ledger entries, and `43` webhook deliveries found **`0` balance mismatches, `0` unbalanced transactions, `0` negative balances, `0` double reversals, and `0` missing outbox rows.**
+After the load tests, a full PostgreSQL check across `306` accounts, `10,018` transactions, `20,036` ledger entries, and `131` webhook deliveries (all `DLQ` against `.invalid`) found **`0` balance mismatches, `0` unbalanced transactions, `0` negative balances, `0` double reversals, `0` reversal-of-reversal rows, `0` missing outbox rows, and `0` orphan `PROCESSING` idempotency records** (`31` active PostgreSQL connections).
 
 To run the load test yourself:
 
@@ -137,8 +139,6 @@ export ADMIN_API_KEY="<your-admin-key-from-.env>"
 LOCUST_PROFILE=mixed PULSEENGINE_ADMIN_KEY="$ADMIN_API_KEY" \
   locust -f locustfile.py --headless --users 25 --spawn-rate 5 --run-time 60s --host http://127.0.0.1:8000
 ```
-
-*Note: Single-host throughput is currently limited by synchronous `PBKDF2-HMAC-SHA256` verification on the event loop for every authenticated request.*
 
 ---
 
@@ -165,13 +165,15 @@ export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
 pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
 ```
 
-Latest verified backend run (Python 3.14.8, PostgreSQL 16, Redis 7): **`82 passed`**, **`94.22%` coverage**, `ruff check app/ tests/ locustfile.py` clean.
+Latest verified backend run (Python 3.14.8, PostgreSQL 16, Redis 7): **`88 passed`**, **`93.28%` coverage**, `ruff check app/ tests/ locustfile.py` clean.
 
 To run the frontend tests:
 
 ```bash
 cd frontend && npm test -- --run
 ```
+
+Latest verified frontend run: **`5` test files, `15 passed`**.
 
 ---
 
