@@ -37,6 +37,23 @@ def mask_webhook_secret(secret: str) -> str:
     return "whsec_***"
 
 
+CLOUD_METADATA_NETWORKS = [
+    ipaddress.ip_network("169.254.0.0/16"),  # Link-local and AWS/cloud metadata (169.254.169.254)
+    ipaddress.ip_network("100.64.0.0/10"),  # Carrier-grade NAT / Alibaba Cloud metadata (100.100.100.200)
+    ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
+]
+
+
+def is_cloud_metadata_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Check if an IP address belongs to link-local or cloud metadata ranges."""
+    if ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        if is_cloud_metadata_ip(ip.ipv4_mapped):
+            return True
+    return any(ip in net for net in CLOUD_METADATA_NETWORKS)
+
+
 def is_ip_private_or_restricted(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Check if an IP address belongs to RFC 1918 private, loopback, link-local, or cloud metadata ranges."""
     if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
@@ -65,7 +82,10 @@ def validate_target_url(url: str) -> str:
     if not hostname:
         raise ValueError("Invalid target URL: hostname is required.")
 
-    # Reject localhost explicitly
+    # Always reject cloud metadata hostnames even when ALLOW_PRIVATE_WEBHOOK_URLS=true
+    if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(".metadata.google.internal"):
+        raise ValueError(f"Webhook target URL '{hostname}' is forbidden (cloud metadata host).")
+
     from app.core.config import settings
 
     if not settings.ALLOW_PRIVATE_WEBHOOK_URLS:
@@ -76,17 +96,8 @@ def validate_target_url(url: str) -> str:
         if hostname == "local" or hostname.endswith(".local"):
             raise ValueError(f"Webhook target URL '{hostname}' is forbidden (local/mDNS address rejected).")
 
-        # Reject cloud metadata hostnames
-        if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(".metadata.google.internal"):
-            raise ValueError(f"Webhook target URL '{hostname}' is forbidden (cloud metadata host).")
-
     # Allow test environments and reserved testing TLDs
     if hostname == "testserver" or any(hostname.endswith(tld) for tld in TEST_DOMAINS):
-        return url
-
-    from app.core.config import settings
-
-    if settings.ALLOW_PRIVATE_WEBHOOK_URLS:
         return url
 
     # Validate raw IP addresses
@@ -96,7 +107,10 @@ def validate_target_url(url: str) -> str:
         ip = None
 
     if ip is not None:
-        if is_ip_private_or_restricted(ip):
+        if settings.ALLOW_PRIVATE_WEBHOOK_URLS:
+            if is_cloud_metadata_ip(ip):
+                raise ValueError(f"Webhook target URL IP '{hostname}' is forbidden (cloud metadata address).")
+        elif is_ip_private_or_restricted(ip):
             raise ValueError(f"Webhook target URL IP '{hostname}' is forbidden (private/cloud metadata address).")
         return url
 

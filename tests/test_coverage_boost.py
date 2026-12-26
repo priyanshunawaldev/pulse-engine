@@ -126,8 +126,25 @@ async def test_do_dispatch_webhook_successful_delivery(test_db):
 
 @pytest.mark.asyncio
 async def test_dispatch_webhook_async_without_session(test_db):
-    # Tests the isolated per-task session helper path against real Postgres
-    result = await _dispatch_webhook_async(str(uuid.uuid4()))
+    from contextlib import asynccontextmanager
+
+    from tests.conftest import USE_SQLITE_TESTS
+
+    if USE_SQLITE_TESTS:
+        @asynccontextmanager
+        async def _fake_session_ctx():
+            yield test_db
+
+        fake_engine = MagicMock()
+        fake_engine.dispose = AsyncMock()
+        with (
+            patch("app.workers.tasks.create_async_engine", return_value=fake_engine),
+            patch("app.workers.tasks.async_sessionmaker", return_value=lambda: _fake_session_ctx()),
+        ):
+            result = await _dispatch_webhook_async(str(uuid.uuid4()))
+    else:
+        # Tests the isolated per-task session helper path against real Postgres
+        result = await _dispatch_webhook_async(str(uuid.uuid4()))
     assert result is False
 
 
@@ -144,11 +161,32 @@ def test_dispatch_webhook_celery_task_retry():
 
 @pytest.mark.asyncio
 async def test_trigger_webhooks_for_transaction_async_without_session(test_db):
-    result = await _trigger_webhooks_for_transaction_async(
-        str(uuid.uuid4()),
-        [str(uuid.uuid4())],
-        "transaction.completed",
-    )
+    from contextlib import asynccontextmanager
+
+    from tests.conftest import USE_SQLITE_TESTS
+
+    if USE_SQLITE_TESTS:
+        @asynccontextmanager
+        async def _fake_session_ctx():
+            yield test_db
+
+        fake_engine = MagicMock()
+        fake_engine.dispose = AsyncMock()
+        with (
+            patch("app.workers.tasks.create_async_engine", return_value=fake_engine),
+            patch("app.workers.tasks.async_sessionmaker", return_value=lambda: _fake_session_ctx()),
+        ):
+            result = await _trigger_webhooks_for_transaction_async(
+                str(uuid.uuid4()),
+                [str(uuid.uuid4())],
+                "transaction.completed",
+            )
+    else:
+        result = await _trigger_webhooks_for_transaction_async(
+            str(uuid.uuid4()),
+            [str(uuid.uuid4())],
+            "transaction.completed",
+        )
     assert result == []
 
 

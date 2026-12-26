@@ -1,6 +1,8 @@
+import asyncio
 import secrets
 from typing import Annotated, Any
 
+import jwt
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
@@ -12,10 +14,17 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.logging import logger
 from app.core.redis import get_redis_dep
-from app.core.security import check_rate_limit, decode_token, hash_api_key
+from app.core.security import (
+    api_key_hmac_lookup_hashes,
+    api_key_legacy_lookup_hashes,
+    check_rate_limit,
+    decode_clerk_token,
+    decode_token,
+)
 from app.models.auth import APIKeyRecord
 
 MIN_ADMIN_KEY_LENGTH = 32
+MAX_API_KEY_LENGTH = 256
 
 bearer_scheme = HTTPBearer(auto_error=False)
 api_key_header_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -29,9 +38,14 @@ class AuthContext:
         identifier: str,
         details: dict[str, Any] | None = None,
     ):
-        self.auth_type = auth_type  # "api_key" | "jwt"
+        self.auth_type = auth_type  # "api_key" | "jwt" | "clerk_jwt"
         self.identifier = identifier
         self.details = details or {}
+
+    @property
+    def scoped_owner_id(self) -> str | None:
+        """Return owner identifier for tenant-scoped Clerk sessions; None for unscoped machine credentials."""
+        return self.identifier if self.auth_type == "clerk_jwt" else None
 
 
 def require_admin_key(
@@ -71,33 +85,64 @@ async def get_current_auth(
     """
     auth_ctx: AuthContext | None = None
 
-    # 1. Check API Key
+    # 1. Check API Key (reject oversized keys before any hashing or DB query)
     if x_api_key:
-        key_hash = hash_api_key(x_api_key)
+        if len(x_api_key) > MAX_API_KEY_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid authentication credentials.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        fast_candidates = api_key_hmac_lookup_hashes(x_api_key)
         stmt = select(APIKeyRecord).where(
-            APIKeyRecord.key_hash == key_hash,
+            APIKeyRecord.key_hash.in_(fast_candidates),
             APIKeyRecord.is_active.is_(True),
         )
-        result = await session.execute(stmt)
-        record = result.scalar_one_or_none()
-        if record and secrets.compare_digest(record.key_hash, key_hash):
+        record = (await session.execute(stmt)).scalar_one_or_none()
+        matched_candidates = fast_candidates
+
+        if record is None and settings.ALLOW_LEGACY_API_KEY_HASHES:
+            legacy_candidates = await asyncio.to_thread(api_key_legacy_lookup_hashes, x_api_key)
+            stmt = select(APIKeyRecord).where(
+                APIKeyRecord.key_hash.in_(legacy_candidates),
+                APIKeyRecord.is_active.is_(True),
+            )
+            record = (await session.execute(stmt)).scalar_one_or_none()
+            matched_candidates = legacy_candidates
+
+        if record and any(secrets.compare_digest(record.key_hash, candidate) for candidate in matched_candidates):
             auth_ctx = AuthContext(
                 auth_type="api_key",
                 identifier=f"apikey:{record.id}",
                 details={"key_id": str(record.id), "name": record.name},
             )
 
-    # 2. Check JWT Bearer
+    # 2. Check JWT Bearer (explicit alg dispatch — no cross-algorithm fallback)
     if not auth_ctx and bearer_creds and bearer_creds.credentials:
+        token = bearer_creds.credentials
         try:
-            payload = decode_token(bearer_creds.credentials)
-            sub = payload.get("sub")
-            if sub and payload.get("type") == "access":
-                auth_ctx = AuthContext(
-                    auth_type="jwt",
-                    identifier=f"jwt:{sub}",
-                    details=payload,
-                )
+            alg = jwt.get_unverified_header(token).get("alg")
+            if alg in {"HS256", "HS384", "HS512"} and alg == settings.JWT_ALGORITHM:
+                payload = decode_token(token)
+                sub = payload.get("sub")
+                if sub and payload.get("type") == "access":
+                    auth_ctx = AuthContext(
+                        auth_type="jwt",
+                        identifier=f"jwt:{sub}",
+                        details=payload,
+                    )
+            elif alg == "RS256":
+                payload = await decode_clerk_token(token)
+                sub = payload.get("sub")
+                if sub:
+                    auth_ctx = AuthContext(
+                        auth_type="clerk_jwt",
+                        identifier=f"clerk:{sub}",
+                        details=payload,
+                    )
+            else:
+                raise ValueError(f"Unsupported JWT algorithm: {alg!r}")
         except Exception:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,

@@ -49,6 +49,7 @@ async def create_transaction(
             session=session,
             redis=redis,
             payload=payload,
+            owner_id=auth.scoped_owner_id,
         )
         return response
     except AccountNotFoundError as exc:
@@ -77,7 +78,7 @@ async def get_transactions_list(
     auth: AuthContext = Depends(get_current_auth),
 ) -> TransactionListResponseSchema:
     """List transactions with cursor pagination."""
-    return await list_transactions(session, limit=limit, cursor=cursor)
+    return await list_transactions(session, limit=limit, cursor=cursor, owner_id=auth.scoped_owner_id)
 
 
 @router.get("/{transaction_id}", response_model=TransactionResponseSchema, summary="Get transaction details")
@@ -88,7 +89,7 @@ async def get_single_transaction(
 ) -> TransactionResponseSchema:
     """Fetch transaction details along with all balanced ledger entries."""
     try:
-        return await get_transaction(session, transaction_id)
+        return await get_transaction(session, transaction_id, owner_id=auth.scoped_owner_id)
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -111,6 +112,7 @@ async def reverse_existing_transaction(
             redis=redis,
             transaction_id=transaction_id,
             idempotency_key=idempotency_key,
+            owner_id=auth.scoped_owner_id,
         )
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

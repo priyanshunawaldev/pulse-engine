@@ -28,8 +28,10 @@ async def create_webhook_subscription(
     auth: AuthContext = Depends(get_current_auth),
 ) -> WebhookSubscriptionResponseSchema:
     """Register a new HMAC-signed webhook subscription scoped to an account."""
-    # Verify account exists
+    # Verify account exists (and belongs to caller when tenant-scoped)
     stmt = select(Account).where(Account.id == payload.account_id)
+    if auth.scoped_owner_id is not None:
+        stmt = stmt.where(Account.owner_id == auth.scoped_owner_id)
     res = await session.execute(stmt)
     if not res.scalar_one_or_none():
         raise HTTPException(
@@ -42,6 +44,7 @@ async def create_webhook_subscription(
 
     subscription = WebhookSubscription(
         account_id=payload.account_id,
+        owner_id=auth.scoped_owner_id,
         target_url=payload.target_url,
         event_types=payload.event_types,
         secret=secret,
@@ -66,6 +69,9 @@ async def list_webhook_subscriptions(
     stmt = select(WebhookSubscription).order_by(
         WebhookSubscription.id.desc(),
     ).limit(limit + 1)
+
+    if auth.scoped_owner_id is not None:
+        stmt = stmt.where(WebhookSubscription.owner_id == auth.scoped_owner_id)
 
     if account_id:
         stmt = stmt.where(WebhookSubscription.account_id == account_id)
@@ -104,6 +110,8 @@ async def deactivate_webhook_subscription(
 ) -> None:
     """Deactivate a webhook subscription to cease future deliveries."""
     stmt = select(WebhookSubscription).where(WebhookSubscription.id == subscription_id)
+    if auth.scoped_owner_id is not None:
+        stmt = stmt.where(WebhookSubscription.owner_id == auth.scoped_owner_id)
     result = await session.execute(stmt)
     sub = result.scalar_one_or_none()
 
@@ -124,6 +132,12 @@ async def get_subscription_deliveries(
     auth: AuthContext = Depends(get_current_auth),
 ) -> WebhookDeliveryListResponseSchema:
     """Get delivery history and dead-letter queue records for a webhook subscription."""
+    sub_stmt = select(WebhookSubscription.id).where(WebhookSubscription.id == subscription_id)
+    if auth.scoped_owner_id is not None:
+        sub_stmt = sub_stmt.where(WebhookSubscription.owner_id == auth.scoped_owner_id)
+    if (await session.execute(sub_stmt)).scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook subscription not found.")
+
     stmt = (
         select(WebhookDelivery)
         .where(WebhookDelivery.subscription_id == subscription_id)

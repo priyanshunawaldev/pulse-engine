@@ -48,11 +48,19 @@ def _resolve_postgres_test_url() -> str:
 
 
 def _resolve_redis_test_url() -> str:
-    raw_url = os.getenv("TEST_REDIS_URL") or os.getenv("REDIS_URL")
+    test_url = os.getenv("TEST_REDIS_URL")
+    if test_url:
+        return test_url
+    raw_url = os.getenv("REDIS_URL")
     if not raw_url:
         raise RuntimeError(
-            "REDIS_URL (or TEST_REDIS_URL) must be set to a real Redis URL "
+            "TEST_REDIS_URL (or REDIS_URL with ALLOW_DESTRUCTIVE_REDIS_FLUSH=1) must be set "
             "(or set USE_SQLITE_TESTS=1 explicitly)."
+        )
+    if os.getenv("ALLOW_DESTRUCTIVE_REDIS_FLUSH") != "1":
+        raise RuntimeError(
+            "Refusing to run FLUSHDB against REDIS_URL without explicit TEST_REDIS_URL "
+            "or ALLOW_DESTRUCTIVE_REDIS_FLUSH=1."
         )
     return raw_url
 
