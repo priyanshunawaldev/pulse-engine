@@ -12,6 +12,7 @@ from app.api.v1.router import api_v1_router
 from app.core.config import settings
 from app.core.logging import logger, setup_logging
 from app.core.redis import close_redis, get_redis
+from app.services.ledger_service import InvalidCursorError
 
 
 @asynccontextmanager
@@ -53,6 +54,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(InvalidCursorError)
+async def invalid_cursor_exception_handler(request: Request, exc: InvalidCursorError):
+    """Return 400 Bad Request for malformed pagination cursors instead of 500."""
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"detail": str(exc)},
+    )
 
 
 @app.exception_handler(RequestValidationError)

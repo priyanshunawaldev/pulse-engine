@@ -1,13 +1,18 @@
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin_key
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.logging import logger
+from app.core.redis import get_redis_dep
 from app.core.security import (
+    check_rate_limit,
     create_access_token,
     create_refresh_token,
     decode_token,
@@ -29,12 +34,37 @@ from app.schemas.auth import (
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
+async def _enforce_auth_rate_limit(request: Request, redis: Redis, scope: str) -> None:
+    """Protect unauthenticated token endpoints against credential stuffing bots."""
+    client_host = request.client.host if request.client else "unknown"
+    identifier = f"auth:{scope}:{client_host}"
+    try:
+        allowed, remaining = await check_rate_limit(
+            redis=redis,
+            identifier=identifier,
+            capacity=settings.AUTH_RATE_LIMIT_REQUESTS,
+            refill_rate=settings.AUTH_RATE_LIMIT_REQUESTS / settings.AUTH_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except (RedisError, OSError) as exc:
+        logger.warning("redis_auth_rate_limit_fail_open", identifier=identifier, error=str(exc))
+        return
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many authentication attempts. Remaining capacity: {remaining} tokens.",
+            headers={"Retry-After": "1"},
+        )
+
+
 @router.post("/token", response_model=TokenResponseSchema, summary="Obtain JWT access & refresh tokens")
 async def obtain_token(
+    request: Request,
     payload: TokenRequestSchema,
     session: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis_dep),
 ) -> TokenResponseSchema:
     """Client credentials flow: exchanges client_id and client_secret for JWT access and refresh tokens."""
+    await _enforce_auth_rate_limit(request, redis, "token")
     stmt = select(ClientRecord).where(
         ClientRecord.client_id == payload.client_id,
         ClientRecord.is_active.is_(True),
@@ -70,9 +100,12 @@ async def obtain_token(
 
 @router.post("/refresh", response_model=TokenResponseSchema, summary="Refresh JWT access token")
 async def refresh_access_token(
+    request: Request,
     payload: RefreshTokenRequestSchema,
+    redis: Redis = Depends(get_redis_dep),
 ) -> TokenResponseSchema:
     """Refreshes an expired access token using a valid refresh token."""
+    await _enforce_auth_rate_limit(request, redis, "refresh")
     try:
         decoded = decode_token(payload.refresh_token)
         if decoded.get("type") != "refresh":

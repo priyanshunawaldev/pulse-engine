@@ -1,11 +1,12 @@
 import base64
+import binascii
 import secrets
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -75,17 +76,25 @@ class TransactionAlreadyReversedError(LedgerError):
     pass
 
 
+class InvalidCursorError(LedgerError):
+    """Raised when a pagination cursor is malformed."""
+    pass
+
+
 def encode_cursor(record_id: uuid.UUID) -> str:
     """Encode time-sortable UUIDv7 into base64 cursor."""
     return base64.urlsafe_b64encode(str(record_id).encode("utf-8")).decode("utf-8")
 
 
 def decode_cursor(cursor: str) -> uuid.UUID:
-    """Decode cursor string into UUIDv7."""
-    raw = base64.urlsafe_b64decode(cursor.encode("utf-8")).decode("utf-8")
-    if "|" in raw:
-        raw = raw.split("|")[-1]
-    return uuid.UUID(raw)
+    """Decode cursor string into UUIDv7, raising InvalidCursorError on malformed input."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("utf-8")).decode("utf-8")
+        if "|" in raw:
+            raw = raw.split("|")[-1]
+        return uuid.UUID(raw)
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise InvalidCursorError("Invalid pagination cursor.") from exc
 
 
 def _best_effort_dispatch_webhooks(delivery_ids: list[str]) -> None:
@@ -114,6 +123,7 @@ def _is_postgres(session: AsyncSession) -> bool:
 async def create_account(
     session: AsyncSession,
     payload: AccountCreateSchema,
+    owner_id: str | None = None,
 ) -> AccountResponseSchema:
     """Create a new financial ledger account with 0 or initial positive balance."""
     random_part = secrets.token_hex(6).upper()
@@ -122,6 +132,7 @@ async def create_account(
     account = Account(
         account_number=acc_num,
         owner_name=payload.owner_name,
+        owner_id=owner_id,
         currency=payload.currency.upper(),
         initial_balance=payload.initial_balance,
         balance=payload.initial_balance,
@@ -138,9 +149,12 @@ async def create_account(
 async def get_account(
     session: AsyncSession,
     account_id: uuid.UUID,
+    owner_id: str | None = None,
 ) -> AccountResponseSchema:
     """Fetch an account by UUID."""
     stmt = select(Account).where(Account.id == account_id)
+    if owner_id is not None:
+        stmt = stmt.where(Account.owner_id == owner_id)
     account = (await session.execute(stmt)).scalar_one_or_none()
     if not account:
         raise AccountNotFoundError(f"Account with ID '{account_id}' was not found.")
@@ -151,9 +165,12 @@ async def list_accounts(
     session: AsyncSession,
     limit: int = 20,
     cursor: str | None = None,
+    owner_id: str | None = None,
 ) -> AccountListResponseSchema:
     """List accounts using UUIDv7 cursor-based pagination."""
     stmt = select(Account).order_by(Account.id.desc()).limit(limit + 1)
+    if owner_id is not None:
+        stmt = stmt.where(Account.owner_id == owner_id)
 
     if cursor:
         cursor_id = decode_cursor(cursor)
@@ -176,9 +193,12 @@ async def list_accounts(
 async def close_account(
     session: AsyncSession,
     account_id: uuid.UUID,
+    owner_id: str | None = None,
 ) -> AccountResponseSchema:
     """Soft-close an account. Audit trail is strictly preserved."""
     stmt = select(Account).where(Account.id == account_id)
+    if owner_id is not None:
+        stmt = stmt.where(Account.owner_id == owner_id)
     account = (await session.execute(stmt)).scalar_one_or_none()
     if not account:
         raise AccountNotFoundError(f"Account with ID '{account_id}' was not found.")
@@ -234,6 +254,7 @@ async def _validate_and_apply_entries(
     *,
     reversed_transaction_id: uuid.UUID | None = None,
     outbox_event_type: str = "transaction.completed",
+    owner_id: str | None = None,
 ) -> tuple[TransactionResponseSchema, list[str]]:
     """
     Executes inside caller's active Postgres transaction (no Redis/network I/O):
@@ -253,7 +274,8 @@ async def _validate_and_apply_entries(
     accounts_by_id = {acc.id: acc for acc in accounts_list}
 
     for a_id in account_ids:
-        if a_id not in accounts_by_id:
+        acc = accounts_by_id.get(a_id)
+        if acc is None or (owner_id is not None and acc.owner_id != owner_id):
             raise AccountNotFoundError(f"Account ID '{a_id}' does not exist.")
 
     for acc in accounts_by_id.values():
@@ -378,10 +400,40 @@ async def _validate_and_apply_entries(
 # ---------------------------------------------------------
 
 
+async def _assert_accounts_owned(
+    session: AsyncSession,
+    account_ids: list[uuid.UUID],
+    owner_id: str,
+) -> None:
+    """Verify every referenced account exists and is owned by owner_id (raises 404 otherwise)."""
+    unique_ids = set(account_ids)
+    stmt = select(Account.id).where(Account.id.in_(unique_ids), Account.owner_id == owner_id)
+    owned_ids = set((await session.execute(stmt)).scalars().all())
+    missing = unique_ids - owned_ids
+    if missing:
+        missing_id = sorted(missing, key=str)[0]
+        raise AccountNotFoundError(f"Account ID '{missing_id}' does not exist.")
+
+
+async def _transaction_owned_by(
+    session: AsyncSession,
+    tx: Transaction,
+    owner_id: str,
+) -> bool:
+    """Return True iff tx has at least one ledger entry and every entry account belongs to owner_id."""
+    if not tx.entries:
+        return False
+    account_ids = {entry.account_id for entry in tx.entries}
+    stmt = select(Account.id).where(Account.id.in_(account_ids), Account.owner_id == owner_id)
+    owned_ids = set((await session.execute(stmt)).scalars().all())
+    return owned_ids == account_ids
+
+
 async def post_transaction(
     session: AsyncSession,
     redis: Redis,
     payload: TransactionCreateSchema,
+    owner_id: str | None = None,
 ) -> tuple[TransactionResponseSchema, bool]:
     """
     Executes an atomic double-entry transaction:
@@ -398,6 +450,11 @@ async def post_transaction(
         raise DoubleEntryInvariantError(
             "Transaction must involve at least two distinct accounts to preserve double-entry integrity."
         )
+
+    # Check tenant ownership BEFORE checking cached idempotency to prevent cross-tenant key probing
+    if owner_id is not None:
+        await _assert_accounts_owned(session, account_ids, owner_id)
+        await session.rollback()
 
     # Pre-check cached idempotency before acquiring Redis locks (read-only)
     cached = await lookup_idempotency(session, payload.idempotency_key, request_hash)
@@ -423,6 +480,7 @@ async def post_transaction(
                 session=session,
                 payload=payload,
                 outbox_event_type="transaction.completed",
+                owner_id=owner_id,
             )
         except Exception:
             await session.rollback()
@@ -440,6 +498,7 @@ async def post_transaction(
 async def get_transaction(
     session: AsyncSession,
     transaction_id: uuid.UUID,
+    owner_id: str | None = None,
 ) -> TransactionResponseSchema:
     """Fetch a transaction with all ledger entries."""
     stmt = (
@@ -449,6 +508,8 @@ async def get_transaction(
     )
     tx = (await session.execute(stmt)).scalar_one_or_none()
     if not tx:
+        raise TransactionNotFoundError(f"Transaction ID '{transaction_id}' was not found.")
+    if owner_id is not None and not await _transaction_owned_by(session, tx, owner_id):
         raise TransactionNotFoundError(f"Transaction ID '{transaction_id}' was not found.")
 
     return TransactionResponseSchema(
@@ -466,6 +527,7 @@ async def list_transactions(
     session: AsyncSession,
     limit: int = 20,
     cursor: str | None = None,
+    owner_id: str | None = None,
 ) -> TransactionListResponseSchema:
     """List transactions using UUIDv7 cursor-based pagination."""
     stmt = (
@@ -474,6 +536,21 @@ async def list_transactions(
         .order_by(Transaction.id.desc())
         .limit(limit + 1)
     )
+    if owner_id is not None:
+        has_owned_leg = exists(
+            select(LedgerEntry.id)
+            .join(Account, LedgerEntry.account_id == Account.id)
+            .where(LedgerEntry.transaction_id == Transaction.id, Account.owner_id == owner_id)
+        )
+        has_foreign_leg = exists(
+            select(LedgerEntry.id)
+            .join(Account, LedgerEntry.account_id == Account.id)
+            .where(
+                LedgerEntry.transaction_id == Transaction.id,
+                or_(Account.owner_id.is_(None), Account.owner_id != owner_id),
+            )
+        )
+        stmt = stmt.where(has_owned_leg, ~has_foreign_leg)
 
     if cursor:
         cursor_id = decode_cursor(cursor)
@@ -508,6 +585,7 @@ async def reverse_transaction(
     redis: Redis,
     transaction_id: uuid.UUID,
     idempotency_key: str | None = None,
+    owner_id: str | None = None,
 ) -> TransactionResponseSchema:
     """
     Atomically reverse a completed transaction in ONE single DB transaction:
@@ -519,15 +597,15 @@ async def reverse_transaction(
     """
     reversal_request_hash = compute_request_hash({"original_transaction_id": str(transaction_id)})
 
-    # 1. Explicit Idempotency-Key read-only replay/mismatch check BEFORE any locks
-    if idempotency_key:
+    # 1. For unscoped callers, fast-path explicit Idempotency-Key replay/mismatch check BEFORE locks
+    if idempotency_key and owner_id is None:
         cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
         cached_body = cached.response_body if cached is not None else None
         await session.rollback()
         if cached_body:
             return TransactionResponseSchema.model_validate(cached_body)
 
-    # 2. Unlocked read to discover account IDs and fail fast before acquiring Redis locks
+    # 2. Unlocked read to discover account IDs, verify tenant ownership, and fail fast before Redis locks
     peek_stmt = (
         select(Transaction)
         .options(selectinload(Transaction.entries))
@@ -537,16 +615,32 @@ async def reverse_transaction(
     if peek_tx is None:
         await session.rollback()
         raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
+    if owner_id is not None and not await _transaction_owned_by(session, peek_tx, owner_id):
+        await session.rollback()
+        raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
     account_ids = [entry.account_id for entry in peek_tx.entries]
     peek_is_reversal = peek_tx.reversed_transaction_id is not None
     peek_status = peek_tx.status
     await session.rollback()  # Guarantee zero open Postgres locks while waiting on Redis
+
+    if idempotency_key and owner_id is not None:
+        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+        cached_body = cached.response_body if cached is not None else None
+        await session.rollback()
+        if cached_body:
+            return TransactionResponseSchema.model_validate(cached_body)
 
     if peek_is_reversal:
         raise TransactionAlreadyReversedError(
             f"Transaction '{transaction_id}' is itself a reversal and cannot be reversed."
         )
     if peek_status != TransactionStatus.COMPLETED:
+        if peek_status == TransactionStatus.REVERSED and idempotency_key:
+            rechecked = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+            rechecked_body = rechecked.response_body if rechecked is not None else None
+            await session.rollback()
+            if rechecked_body:
+                return TransactionResponseSchema.model_validate(rechecked_body)
         raise TransactionAlreadyReversedError(
             f"Transaction '{transaction_id}' cannot be reversed (status={peek_status.value})."
         )
@@ -567,6 +661,8 @@ async def reverse_transaction(
 
                 original_tx = (await session.execute(lock_stmt)).scalar_one_or_none()
                 if not original_tx:
+                    raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
+                if owner_id is not None and not await _transaction_owned_by(session, original_tx, owner_id):
                     raise TransactionNotFoundError(f"Transaction '{transaction_id}' was not found.")
                 # Check explicit caller idempotency key FIRST under the row lock so a concurrent
                 # same-key retry replays 200 (and mismatched key returns 409) before status=REVERSED.
@@ -627,6 +723,7 @@ async def reverse_transaction(
                     payload=reversal_payload,
                     reversed_transaction_id=original_tx.id,
                     outbox_event_type="transaction.reversed",
+                    owner_id=owner_id,
                 )
             except Exception:
                 await session.rollback()

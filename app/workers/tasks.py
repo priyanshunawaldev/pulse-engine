@@ -22,6 +22,7 @@ from app.models.base import uuid7_gen
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.schemas.webhook import (
     TEST_DOMAINS,
+    is_cloud_metadata_ip,
     is_ip_private_or_restricted,
     validate_target_url,
 )
@@ -70,13 +71,12 @@ async def check_runtime_ssrf(target_url: str) -> None:
     if hostname == "testserver" or any(hostname.endswith(tld) for tld in TEST_DOMAINS):
         return
 
-    if settings.ALLOW_PRIVATE_WEBHOOK_URLS:
-        return
+    ip_guard = is_cloud_metadata_ip if settings.ALLOW_PRIVATE_WEBHOOK_URLS else is_ip_private_or_restricted
 
     # If hostname is already a valid IP address, validate_target_url already checked it
     try:
         ip = ipaddress.ip_address(hostname)
-        if is_ip_private_or_restricted(ip):
+        if ip_guard(ip):
             raise ValueError(f"Webhook target URL IP '{hostname}' is forbidden (private/cloud metadata address).")
         return
     except ValueError:
@@ -89,7 +89,7 @@ async def check_runtime_ssrf(target_url: str) -> None:
         for _, _, _, _, sockaddr in addr_info:
             ip_str = sockaddr[0]
             resolved_ip = ipaddress.ip_address(ip_str)
-            if is_ip_private_or_restricted(resolved_ip):
+            if ip_guard(resolved_ip):
                 raise ValueError(
                     f"Resolved IP '{ip_str}' for host '{hostname}' is forbidden (SSRF restricted subnet)."
                 )
@@ -103,10 +103,11 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code in (408, 429) or 500 <= status_code < 600
 
 
-async def _claim_webhook_delivery(session: AsyncSession, delivery_id: uuid.UUID) -> bool:
+async def _claim_webhook_delivery(session: AsyncSession, delivery_id: uuid.UUID) -> int | None:
     """
     Atomically claim a webhook delivery row with a 60s lease before making outbound HTTP I/O.
-    Returns True if this worker won the claim, False if already delivered/DLQ/actively leased.
+    Returns the claimed attempt_count if this worker won the claim, or None if already
+    delivered/DLQ/actively leased.
     """
     now = datetime.now(UTC)
     lease_until = now + timedelta(seconds=WEBHOOK_LEASE_SECONDS)
@@ -137,18 +138,41 @@ async def _claim_webhook_delivery(session: AsyncSession, delivery_id: uuid.UUID)
             attempt_count=WebhookDelivery.attempt_count + 1,
             last_attempt_at=now,
         )
+        .returning(WebhookDelivery.attempt_count)
+    )
+    claimed_attempt = (await session.execute(claim_stmt)).scalar_one_or_none()
+    await session.commit()
+    return claimed_attempt
+
+
+async def _finalize_webhook_delivery(
+    session: AsyncSession,
+    delivery_id: uuid.UUID,
+    claimed_attempt: int,
+    **values,
+) -> bool:
+    """Finalize a claimed delivery only if this worker still owns the active attempt."""
+    stmt = (
+        update(WebhookDelivery)
+        .where(
+            WebhookDelivery.id == delivery_id,
+            WebhookDelivery.status == "PROCESSING",
+            WebhookDelivery.attempt_count == claimed_attempt,
+        )
+        .values(**values)
         .returning(WebhookDelivery.id)
     )
-    claimed_id = (await session.execute(claim_stmt)).scalar_one_or_none()
+    updated = (await session.execute(stmt)).scalar_one_or_none()
     await session.commit()
-    return claimed_id is not None
+    return updated is not None
 
 
 async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> bool:
     """Internal implementation of leased webhook dispatching."""
     delivery_id = uuid.UUID(delivery_id_str)
 
-    if not await _claim_webhook_delivery(session, delivery_id):
+    claimed_attempt = await _claim_webhook_delivery(session, delivery_id)
+    if claimed_attempt is None:
         logger.info("webhook_claim_skipped", delivery_id=delivery_id_str)
         return False
 
@@ -169,11 +193,15 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
     try:
         await check_runtime_ssrf(subscription.target_url)
     except ValueError as exc:
-        delivery.status = "DLQ"
-        delivery.error_detail = f"SSRF security violation: {exc}"
-        delivery.next_retry_at = None
-        delivery.locked_until = None
-        await session.commit()
+        await _finalize_webhook_delivery(
+            session,
+            delivery_id,
+            claimed_attempt,
+            status="DLQ",
+            error_detail=f"SSRF security violation: {exc}",
+            next_retry_at=None,
+            locked_until=None,
+        )
         logger.error(
             "webhook_ssrf_blocked",
             delivery_id=delivery_id_str,
@@ -199,14 +227,21 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
                 content=payload_bytes,
                 headers=headers,
             )
-            delivery.response_status_code = response.status_code
+            status_code = response.status_code
 
-        if 200 <= response.status_code < 300:
-            delivery.status = "DELIVERED"
-            delivery.error_detail = None
-            delivery.next_retry_at = None
-            delivery.locked_until = None
-            await session.commit()
+        if 200 <= status_code < 300:
+            if not await _finalize_webhook_delivery(
+                session,
+                delivery_id,
+                claimed_attempt,
+                status="DELIVERED",
+                response_status_code=status_code,
+                error_detail=None,
+                next_retry_at=None,
+                locked_until=None,
+            ):
+                logger.warning("webhook_finalize_stale_lease", delivery_id=delivery_id_str, attempt=claimed_attempt)
+                return False
             logger.info(
                 "webhook_delivered_successfully",
                 delivery_id=delivery_id_str,
@@ -215,45 +250,61 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
             return True
 
         # Non-retryable 4xx (except 408 and 429) goes straight to DLQ
-        if not _is_retryable_status(response.status_code):
-            delivery.status = "DLQ"
-            delivery.error_detail = f"Non-retryable HTTP {response.status_code}"
-            delivery.next_retry_at = None
-            delivery.locked_until = None
-            await session.commit()
+        if not _is_retryable_status(status_code):
+            await _finalize_webhook_delivery(
+                session,
+                delivery_id,
+                claimed_attempt,
+                status="DLQ",
+                response_status_code=status_code,
+                error_detail=f"Non-retryable HTTP {status_code}",
+                next_retry_at=None,
+                locked_until=None,
+            )
             logger.error(
                 "webhook_delivery_dlq_non_retryable",
                 delivery_id=delivery_id_str,
-                status_code=response.status_code,
+                status_code=status_code,
             )
             return False
 
         raise httpx.HTTPStatusError(
-            f"Retryable HTTP {response.status_code}",
+            f"Retryable HTTP {status_code}",
             request=response.request,
             response=response,
         )
 
     except Exception as exc:
-        delivery.error_detail = str(exc)[:1024]
-        delivery.locked_until = None
-        if delivery.attempt_count >= settings.WEBHOOK_MAX_RETRIES:
-            delivery.status = "DLQ"
-            delivery.next_retry_at = None
-            await session.commit()
+        err_msg = str(exc)[:1024]
+        if claimed_attempt >= settings.WEBHOOK_MAX_RETRIES:
+            await _finalize_webhook_delivery(
+                session,
+                delivery_id,
+                claimed_attempt,
+                status="DLQ",
+                error_detail=err_msg,
+                next_retry_at=None,
+                locked_until=None,
+            )
             logger.error(
                 "webhook_delivery_moved_to_dlq",
                 delivery_id=delivery_id_str,
-                attempts=delivery.attempt_count,
+                attempts=claimed_attempt,
                 error=str(exc),
             )
             return False
 
-        delivery.status = "FAILED"
-        backoff_idx = min(delivery.attempt_count - 1, len(settings.WEBHOOK_RETRY_BACKOFF) - 1)
+        backoff_idx = min(claimed_attempt - 1, len(settings.WEBHOOK_RETRY_BACKOFF) - 1)
         retry_delay = settings.WEBHOOK_RETRY_BACKOFF[backoff_idx]
-        delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=retry_delay)
-        await session.commit()
+        await _finalize_webhook_delivery(
+            session,
+            delivery_id,
+            claimed_attempt,
+            status="FAILED",
+            error_detail=err_msg,
+            next_retry_at=datetime.now(UTC) + timedelta(seconds=retry_delay),
+            locked_until=None,
+        )
         raise exc
 
 

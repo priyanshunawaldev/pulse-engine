@@ -31,6 +31,7 @@ class WebhookSubscription(Base):
         index=True,
         nullable=False,
     )
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     target_url: Mapped[str] = mapped_column(String(512), nullable=False)
     event_types: Mapped[list[str]] = mapped_column(JSONType, nullable=False)  # e.g. ["transaction.completed"]
     secret: Mapped[str] = mapped_column(String(128), nullable=False)  # HMAC signing secret

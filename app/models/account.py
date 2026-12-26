@@ -21,6 +21,7 @@ class Account(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid7_gen)
     account_number: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     owner_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)  # ISO 4217, e.g. "USD", "INR"
     initial_balance: Mapped[Decimal] = mapped_column(
         Numeric(18, 4),

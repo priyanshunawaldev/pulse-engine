@@ -29,7 +29,7 @@ async def create_new_account(
     auth: AuthContext = Depends(get_current_auth),
 ) -> AccountResponseSchema:
     """Create a new ledger account."""
-    return await create_account(session, payload)
+    return await create_account(session, payload, owner_id=auth.scoped_owner_id)
 
 
 @router.get("", response_model=AccountListResponseSchema, summary="List accounts")
@@ -40,7 +40,7 @@ async def get_accounts_list(
     auth: AuthContext = Depends(get_current_auth),
 ) -> AccountListResponseSchema:
     """List accounts using cursor-based pagination."""
-    return await list_accounts(session, limit=limit, cursor=cursor)
+    return await list_accounts(session, limit=limit, cursor=cursor, owner_id=auth.scoped_owner_id)
 
 
 @router.get("/{account_id}", response_model=AccountResponseSchema, summary="Get account details & balance")
@@ -51,7 +51,7 @@ async def get_single_account(
 ) -> AccountResponseSchema:
     """Fetch an account by UUID including current balance snapshot."""
     try:
-        return await get_account(session, account_id)
+        return await get_account(session, account_id, owner_id=auth.scoped_owner_id)
     except AccountNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -64,7 +64,7 @@ async def close_existing_account(
 ) -> AccountResponseSchema:
     """Soft-close an account. Closed accounts cannot post or receive transactions."""
     try:
-        return await close_account(session, account_id)
+        return await close_account(session, account_id, owner_id=auth.scoped_owner_id)
     except AccountNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -80,7 +80,7 @@ async def get_account_ledger_history(
     """Get chronological paginated ledger audit trail of entries and running balances."""
     # Verify account exists first
     try:
-        await get_account(session, account_id)
+        await get_account(session, account_id, owner_id=auth.scoped_owner_id)
     except AccountNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
