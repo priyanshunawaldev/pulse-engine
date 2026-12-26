@@ -188,6 +188,21 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
         return False
 
     subscription = delivery.subscription
+    if not subscription or not subscription.is_active:
+        await _finalize_webhook_delivery(
+            session,
+            delivery_id,
+            claimed_attempt,
+            status="DLQ",
+            error_detail="Subscription deactivated before delivery",
+            next_retry_at=None,
+            locked_until=None,
+        )
+        logger.info(
+            "webhook_delivery_skipped_inactive_subscription",
+            delivery_id=delivery_id_str,
+        )
+        return False
 
     # Runtime SSRF Guard Check with DNS Rebinding Protection
     try:
@@ -220,6 +235,7 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
         "X-PulseEngine-Delivery-ID": delivery_id_str,
     }
 
+    last_status_code: int | None = None
     try:
         async with httpx.AsyncClient(timeout=WEBHOOK_HTTP_TIMEOUT, follow_redirects=False) as client:
             response = await client.post(
@@ -228,6 +244,7 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
                 headers=headers,
             )
             status_code = response.status_code
+            last_status_code = status_code
 
         if 200 <= status_code < 300:
             if not await _finalize_webhook_delivery(
@@ -282,6 +299,7 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
                 delivery_id,
                 claimed_attempt,
                 status="DLQ",
+                response_status_code=last_status_code,
                 error_detail=err_msg,
                 next_retry_at=None,
                 locked_until=None,
@@ -301,6 +319,7 @@ async def _do_dispatch_webhook(session: AsyncSession, delivery_id_str: str) -> b
             delivery_id,
             claimed_attempt,
             status="FAILED",
+            response_status_code=last_status_code,
             error_detail=err_msg,
             next_retry_at=datetime.now(UTC) + timedelta(seconds=retry_delay),
             locked_until=None,

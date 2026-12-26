@@ -3,7 +3,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,20 +46,28 @@ def _is_expired(record: IdempotencyRecord, now: datetime) -> bool:
     return rec_expires_at <= now
 
 
+def _owner_filter(owner_id: str | None):
+    return IdempotencyRecord.owner_id.is_(None) if owner_id is None else IdempotencyRecord.owner_id == owner_id
+
+
 async def lookup_idempotency(
     session: AsyncSession,
     idempotency_key: str,
     request_hash: str,
+    owner_id: str | None = None,
 ) -> IdempotencyRecord | None:
     """
-    Read-only lookup for an active idempotency record:
+    Read-only lookup for an active idempotency record scoped to owner_id:
     - COMPLETED + matching hash -> returns record (for replay)
     - Active + mismatched hash -> raises IdempotencyPayloadMismatchError
     - Active + PROCESSING -> raises IdempotencyConflictError
     - Missing / expired / FAILED -> returns None
     """
     now = datetime.now(UTC)
-    stmt = select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == idempotency_key)
+    stmt = select(IdempotencyRecord).where(
+        IdempotencyRecord.idempotency_key == idempotency_key,
+        _owner_filter(owner_id),
+    )
     record = (await session.execute(stmt)).scalar_one_or_none()
     if record is None or _is_expired(record, now):
         return None
@@ -82,28 +90,35 @@ async def check_or_create_idempotency(
     idempotency_key: str,
     request_hash: str,
     ttl_hours: int = 24,
+    owner_id: str | None = None,
 ) -> tuple[IdempotencyRecord, bool]:
     """
-    Atomically checks or claims an idempotency record inside the active DB transaction.
-    On PostgreSQL, uses INSERT ... ON CONFLICT (idempotency_key) DO NOTHING so concurrent
-    racers serialize cleanly without raising unhandled IntegrityError 500s or leaving
-    orphaned PROCESSING rows when a loser rolls back.
+    Atomically checks or claims an idempotency record inside the active DB transaction,
+    scoped to owner_id (NULL for unscoped machine credentials).
+    On PostgreSQL, uses INSERT ... ON CONFLICT DO NOTHING targeting the matching partial
+    unique index so concurrent racers serialize cleanly without raising IntegrityError 500s.
     """
     now = datetime.now(UTC)
     expires_at = now + timedelta(hours=ttl_hours)
     dialect_name = session.get_bind().dialect.name if session.get_bind() is not None else ""
 
     if dialect_name == "postgresql":
+        conflict_cols = ["idempotency_key"] if owner_id is None else ["owner_id", "idempotency_key"]
+        conflict_where = text("owner_id IS NULL") if owner_id is None else text("owner_id IS NOT NULL")
         insert_stmt = (
             pg_insert(IdempotencyRecord)
             .values(
                 id=uuid7_gen(),
+                owner_id=owner_id,
                 idempotency_key=idempotency_key,
                 request_hash=request_hash,
                 status="PROCESSING",
                 expires_at=expires_at,
             )
-            .on_conflict_do_nothing(index_elements=["idempotency_key"])
+            .on_conflict_do_nothing(
+                index_elements=conflict_cols,
+                index_where=conflict_where,
+            )
             .returning(IdempotencyRecord.id)
         )
         inserted_id = (await session.execute(insert_stmt)).scalar_one_or_none()
@@ -114,12 +129,18 @@ async def check_or_create_idempotency(
         # Existing record won the unique slot — lock/inspect it cleanly
         stmt = (
             select(IdempotencyRecord)
-            .where(IdempotencyRecord.idempotency_key == idempotency_key)
+            .where(
+                IdempotencyRecord.idempotency_key == idempotency_key,
+                _owner_filter(owner_id),
+            )
             .with_for_update()
         )
         record = (await session.execute(stmt)).scalar_one_or_none()
     else:
-        stmt = select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == idempotency_key)
+        stmt = select(IdempotencyRecord).where(
+            IdempotencyRecord.idempotency_key == idempotency_key,
+            _owner_filter(owner_id),
+        )
         record = (await session.execute(stmt)).scalar_one_or_none()
 
     if record is not None:
@@ -162,6 +183,7 @@ async def check_or_create_idempotency(
 
     # SQLite / non-Postgres path for brand-new record
     new_record = IdempotencyRecord(
+        owner_id=owner_id,
         idempotency_key=idempotency_key,
         request_hash=request_hash,
         status="PROCESSING",
@@ -183,9 +205,13 @@ async def complete_idempotency(
     idempotency_key: str,
     status_code: int,
     response_body: dict[str, Any],
+    owner_id: str | None = None,
 ) -> None:
     """Store the final response for subsequent idempotent replay requests."""
-    stmt = select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == idempotency_key)
+    stmt = select(IdempotencyRecord).where(
+        IdempotencyRecord.idempotency_key == idempotency_key,
+        _owner_filter(owner_id),
+    )
     record = (await session.execute(stmt)).scalar_one_or_none()
     if record:
         record.status = "COMPLETED"
@@ -197,9 +223,13 @@ async def complete_idempotency(
 async def mark_idempotency_failed(
     session: AsyncSession,
     idempotency_key: str,
+    owner_id: str | None = None,
 ) -> None:
     """Mark idempotency record as FAILED so that clients can safely retry."""
-    stmt = select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == idempotency_key)
+    stmt = select(IdempotencyRecord).where(
+        IdempotencyRecord.idempotency_key == idempotency_key,
+        _owner_filter(owner_id),
+    )
     record = (await session.execute(stmt)).scalar_one_or_none()
     if record:
         record.status = "FAILED"

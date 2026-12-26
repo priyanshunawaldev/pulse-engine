@@ -123,7 +123,7 @@ async def get_current_auth(
         token = bearer_creds.credentials
         try:
             alg = jwt.get_unverified_header(token).get("alg")
-            if alg == "HS256":
+            if alg in {"HS256", "HS384", "HS512"} and alg == settings.JWT_ALGORITHM:
                 payload = decode_token(token)
                 sub = payload.get("sub")
                 if sub and payload.get("type") == "access":

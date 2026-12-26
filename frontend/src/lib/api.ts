@@ -118,10 +118,13 @@ export function normalizeApiError(status: number, body: unknown): ApiError {
   });
 }
 
-async function parseResponseBody(response: Response): Promise<unknown> {
+async function parseResponseBody(response: Response, { strictJson = false } = {}): Promise<unknown> {
   if (response.status === 204) return null;
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
+    if (strictJson) {
+      return response.json();
+    }
     return response.json().catch(() => null);
   }
   return response.text().catch(() => null);
@@ -227,7 +230,7 @@ export function createApiClient(getToken: TokenGetter): PulseApiClient {
     }
 
     const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
-    const body = await parseResponseBody(response);
+    const body = await parseResponseBody(response, { strictJson: response.ok });
 
     if (!response.ok) {
       throw normalizeApiError(response.status, body);
@@ -292,4 +295,30 @@ export function createApiClient(getToken: TokenGetter): PulseApiClient {
         })}`,
       ),
   };
+}
+
+/**
+ * Fetch accounts across cursor pages (capped at 20 pages / 2,000 accounts) so
+ * pickers in Transfers and Webhooks include accounts older than the newest 100.
+ */
+export async function listAllAccounts(
+  api: Pick<PulseApiClient, "listAccounts">,
+  maxPages = 20,
+): Promise<AccountListResponse> {
+  const all: Account[] = [];
+  let cursor: string | null = null;
+  let hasMore = false;
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await api.listAccounts({ limit: 100, cursor });
+    all.push(...res.items);
+    hasMore = res.has_more;
+    if (!res.has_more || !res.next_cursor) {
+      cursor = null;
+      break;
+    }
+    cursor = res.next_cursor;
+  }
+
+  return { items: all, next_cursor: cursor, has_more: hasMore };
 }

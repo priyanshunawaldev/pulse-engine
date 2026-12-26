@@ -1,5 +1,5 @@
 import { Check, Copy, X } from "lucide-react";
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import type { HealthCheckSnapshot } from "../types/ledger";
 
 type BadgeTone = "success" | "warning" | "danger" | "neutral";
@@ -161,6 +161,61 @@ export function InlineAlert({
   );
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function useDialogFocus(open: boolean, onClose: () => void) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = containerRef.current;
+
+    if (container) {
+      const firstFocusable = container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (firstFocusable ?? container).focus();
+    }
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== "Tab" || !container) return;
+      const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        container.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !container.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [open]);
+
+  return containerRef;
+}
+
 export function Modal({
   open,
   title,
@@ -176,14 +231,7 @@ export function Modal({
   children: ReactNode;
   widthClass?: string;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const containerRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
   return (
@@ -194,7 +242,9 @@ export function Modal({
       aria-label={title}
     >
       <div
-        className={`w-full ${widthClass} bg-surface border border-border rounded-2xl shadow-xl max-h-[90vh] flex flex-col overflow-hidden`}
+        ref={containerRef}
+        tabIndex={-1}
+        className={`w-full ${widthClass} bg-surface border border-border rounded-2xl shadow-xl max-h-[90vh] flex flex-col overflow-hidden focus:outline-none`}
       >
         <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-border">
           <div>
@@ -231,14 +281,7 @@ export function Drawer({
   children: ReactNode;
   widthClass?: string;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const containerRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
   return (
@@ -250,7 +293,9 @@ export function Drawer({
     >
       <div className="flex-1" onClick={onClose} aria-hidden="true" />
       <aside
-        className={`w-full ${widthClass} bg-surface border-l border-border shadow-2xl h-full flex flex-col`}
+        ref={containerRef}
+        tabIndex={-1}
+        className={`w-full ${widthClass} bg-surface border-l border-border shadow-2xl h-full flex flex-col focus:outline-none`}
       >
         <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-border">
           <div className="min-w-0">

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import {
   Button,
   CopyableId,
@@ -55,10 +55,15 @@ export function AccountsPage() {
     enabled: Boolean(ledgerAccount),
   });
 
+  const createSessionRef = useRef(0);
+  const closeSessionRef = useRef(0);
+
   const createMutation = useMutation({
-    mutationFn: api.createAccount,
-    onSuccess: () => {
+    mutationFn: ({ payload }: { payload: { owner_name: string; currency: string; initial_balance: string }; sessionId: number }) =>
+      api.createAccount(payload),
+    onSuccess: (_created, vars) => {
       invalidateLedgerQueries(qc);
+      if (vars.sessionId !== createSessionRef.current) return;
       setCreateOpen(false);
       setOwnerName("");
       setCurrency("USD");
@@ -66,20 +71,28 @@ export function AccountsPage() {
       setFormError(null);
       setCursorStack([null]);
     },
-    onError: (err: Error) => setFormError(err.message),
+    onError: (err: Error, vars) => {
+      if (vars.sessionId !== createSessionRef.current) return;
+      setFormError(err.message);
+    },
   });
 
   const closeMutation = useMutation({
-    mutationFn: (accountId: string) => api.closeAccount(accountId),
-    onSuccess: (updated) => {
+    mutationFn: ({ accountId }: { accountId: string; sessionId: number }) =>
+      api.closeAccount(accountId),
+    onSuccess: (updated, vars) => {
       invalidateLedgerQueries(qc);
-      setCloseTarget(null);
-      setCloseError(null);
       if (ledgerAccount?.id === updated.id) {
         setLedgerAccount(updated);
       }
+      if (vars.sessionId !== closeSessionRef.current) return;
+      setCloseTarget(null);
+      setCloseError(null);
     },
-    onError: (err: Error) => setCloseError(err.message),
+    onError: (err: Error, vars) => {
+      if (vars.sessionId !== closeSessionRef.current) return;
+      setCloseError(err.message);
+    },
   });
 
   const handleCreateSubmit = (e: FormEvent) => {
@@ -106,9 +119,12 @@ export function AccountsPage() {
     }
 
     createMutation.mutate({
-      owner_name: trimmedOwner,
-      currency: trimmedCurrency,
-      initial_balance: formattedBalance,
+      payload: {
+        owner_name: trimmedOwner,
+        currency: trimmedCurrency,
+        initial_balance: formattedBalance,
+      },
+      sessionId: createSessionRef.current,
     });
   };
 
@@ -129,6 +145,7 @@ export function AccountsPage() {
         <Button
           variant="primary"
           onClick={() => {
+            createSessionRef.current += 1;
             setFormError(null);
             setCreateOpen(true);
           }}
@@ -174,7 +191,15 @@ export function AccountsPage() {
                     title="No accounts yet"
                     description="Create at least two accounts in the same currency to post balanced double-entry transactions."
                     action={
-                      <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => {
+                          createSessionRef.current += 1;
+                          setFormError(null);
+                          setCreateOpen(true);
+                        }}
+                      >
                         Create First Account
                       </Button>
                     }
@@ -211,6 +236,7 @@ export function AccountsPage() {
                         size="sm"
                         variant="danger"
                         onClick={() => {
+                          closeSessionRef.current += 1;
                           setCloseError(null);
                           setCloseTarget(acc);
                         }}
@@ -254,7 +280,10 @@ export function AccountsPage() {
         open={createOpen}
         title="Create Ledger Account"
         subtitle="Account is auto-scoped to your authenticated Clerk identity."
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          createSessionRef.current += 1;
+          setCreateOpen(false);
+        }}
       >
         <form onSubmit={handleCreateSubmit} className="space-y-4">
           {formError && <InlineAlert tone="danger" title="Validation Error" message={formError} />}
@@ -309,7 +338,13 @@ export function AccountsPage() {
           </div>
 
           <div className="pt-2 flex items-center justify-end gap-2 border-t border-border">
-            <Button type="button" onClick={() => setCreateOpen(false)}>
+            <Button
+              type="button"
+              onClick={() => {
+                createSessionRef.current += 1;
+                setCreateOpen(false);
+              }}
+            >
               Cancel
             </Button>
             <Button type="submit" variant="primary" disabled={createMutation.isPending}>
@@ -324,7 +359,10 @@ export function AccountsPage() {
         open={Boolean(closeTarget)}
         title="Soft-Close Account"
         subtitle={closeTarget ? `${closeTarget.account_number} · ${closeTarget.owner_name}` : undefined}
-        onClose={() => setCloseTarget(null)}
+        onClose={() => {
+          closeSessionRef.current += 1;
+          setCloseTarget(null);
+        }}
       >
         <div className="space-y-4">
           {closeError && <InlineAlert tone="danger" title="Close Failed" message={closeError} />}
@@ -333,11 +371,24 @@ export function AccountsPage() {
             it. Historical ledger entries remain strictly immutable and auditable.
           </p>
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
-            <Button onClick={() => setCloseTarget(null)}>Cancel</Button>
+            <Button
+              onClick={() => {
+                closeSessionRef.current += 1;
+                setCloseTarget(null);
+              }}
+            >
+              Cancel
+            </Button>
             <Button
               variant="danger"
               disabled={closeMutation.isPending || !closeTarget}
-              onClick={() => closeTarget && closeMutation.mutate(closeTarget.id)}
+              onClick={() =>
+                closeTarget &&
+                closeMutation.mutate({
+                  accountId: closeTarget.id,
+                  sessionId: closeSessionRef.current,
+                })
+              }
             >
               {closeMutation.isPending ? "Closing..." : "Confirm Soft-Close"}
             </Button>

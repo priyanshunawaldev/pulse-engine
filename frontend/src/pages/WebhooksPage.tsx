@@ -12,6 +12,7 @@ import {
   formatTimestamp,
 } from "../components/ui";
 import { useApiClient } from "../hooks/useApiClient";
+import { listAllAccounts } from "../lib/api";
 import type { DeliveryStatus, WebhookSubscription } from "../types/ledger";
 
 const LEDGER_KEYS = [["accounts"], ["account-ledger"], ["transactions"], ["webhooks"]];
@@ -88,7 +89,7 @@ export function WebhooksPage() {
 
   const accountsQuery = useQuery({
     queryKey: ["accounts", "webhooks-filter"],
-    queryFn: () => api.listAccounts({ limit: 100 }),
+    queryFn: () => listAllAccounts(api),
   });
 
   const webhooksQuery = useQuery({

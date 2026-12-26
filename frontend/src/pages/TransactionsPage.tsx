@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Button,
   CopyableId,
@@ -11,7 +11,7 @@ import {
   formatTimestamp,
 } from "../components/ui";
 import { useApiClient } from "../hooks/useApiClient";
-import { ApiError } from "../lib/api";
+import { ApiError, listAllAccounts } from "../lib/api";
 import {
   formatDecimal4,
   normalizeDecimal4String,
@@ -418,22 +418,31 @@ export function TransactionDetailDrawer({
     message: string;
   } | null>(null);
 
+  const activeTxIdRef = useRef<string | null>(transaction?.id ?? null);
+  const reverseReqIdRef = useRef(0);
+
   useEffect(() => {
+    activeTxIdRef.current = transaction?.id ?? null;
+    reverseReqIdRef.current += 1;
     setReverseKey(generateDraftKey("rev"));
     setReverseAlert(null);
   }, [transaction?.id]);
 
   const handleReverse = async () => {
     if (!transaction) return;
+    const txId = transaction.id;
+    const reqId = ++reverseReqIdRef.current;
     setReverseAlert(null);
     try {
-      const mirror = await onReverse(transaction.id, reverseKey.trim());
+      const mirror = await onReverse(txId, reverseKey.trim());
+      if (activeTxIdRef.current !== txId || reverseReqIdRef.current !== reqId) return;
       setReverseAlert({
         tone: "success",
         title: "200 Transaction Reversed",
         message: `Committed mirror reversal transaction ${mirror.id}.`,
       });
     } catch (err) {
+      if (activeTxIdRef.current !== txId || reverseReqIdRef.current !== reqId) return;
       if (err instanceof ApiError) {
         const title =
           err.status === 422
@@ -598,7 +607,7 @@ export function TransactionsPage() {
 
   const accountsQuery = useQuery({
     queryKey: ["accounts", "composer"],
-    queryFn: () => api.listAccounts({ limit: 100 }),
+    queryFn: () => listAllAccounts(api),
   });
 
   const transactionsQuery = useQuery({
@@ -614,7 +623,10 @@ export function TransactionsPage() {
   const reverseMutation = useMutation({
     mutationFn: ({ txId, key }: { txId: string; key: string }) =>
       api.reverseTransaction(txId, key),
-    onSuccess: () => invalidateLedgerQueries(qc),
+    onSuccess: (_mirror, vars) => {
+      invalidateLedgerQueries(qc);
+      setSelectedTx((prev) => (prev && prev.id === vars.txId ? { ...prev, status: "REVERSED" } : prev));
+    },
   });
 
   return (

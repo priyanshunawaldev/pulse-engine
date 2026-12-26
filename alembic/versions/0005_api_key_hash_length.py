@@ -29,10 +29,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.alter_column(
-        "api_keys",
-        "key_hash",
-        existing_type=sa.String(length=128),
-        type_=sa.String(length=64),
-        existing_nullable=False,
-    )
+    # Keep key_hash widened to 128 chars on downgrade because versioned HMAC-SHA256
+    # hashes are 76 characters (`hmac_sha256$<64-hex>`) and narrowing would fail or
+    # truncate active credentials.
+    pass

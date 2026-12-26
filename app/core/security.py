@@ -31,14 +31,15 @@ end
 local delta = math.max(0, now - last_refreshed)
 local filled_tokens = math.min(capacity, last_tokens + (delta * refill_rate))
 
+local ttl = math.max(math.ceil(capacity / math.max(refill_rate, 0.0001)) * 2, 1)
 if filled_tokens >= requested then
     local new_tokens = filled_tokens - requested
     redis.call('HSET', key, 'tokens', tostring(new_tokens), 'last_refreshed', tostring(now))
-    redis.call('EXPIRE', key, math.ceil(capacity / math.max(refill_rate, 1)) * 2)
+    redis.call('EXPIRE', key, ttl)
     return {1, math.floor(new_tokens)}
 else
     redis.call('HSET', key, 'tokens', tostring(filled_tokens), 'last_refreshed', tostring(now))
-    redis.call('EXPIRE', key, math.ceil(capacity / math.max(refill_rate, 1)) * 2)
+    redis.call('EXPIRE', key, ttl)
     return {0, math.floor(filled_tokens)}
 end
 """

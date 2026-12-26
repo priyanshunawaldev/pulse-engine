@@ -4,7 +4,17 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, Numeric, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Numeric,
+    String,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
@@ -25,7 +35,8 @@ class Transaction(Base):
     __tablename__ = "transactions"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid7_gen)
-    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[TransactionStatus] = mapped_column(
         Enum(TransactionStatus, native_enum=False),
@@ -50,6 +61,24 @@ class Transaction(Base):
         back_populates="transaction",
         cascade="all, delete-orphan",
         order_by="LedgerEntry.created_at",
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_transactions_idempotency_key_unscoped",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("owner_id IS NULL"),
+            sqlite_where=text("owner_id IS NULL"),
+        ),
+        Index(
+            "uq_transactions_owner_idempotency_key",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("owner_id IS NOT NULL"),
+            sqlite_where=text("owner_id IS NOT NULL"),
+        ),
     )
 
 

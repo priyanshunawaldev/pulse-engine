@@ -308,6 +308,7 @@ async def _validate_and_apply_entries(
             )
 
     tx = Transaction(
+        owner_id=owner_id,
         idempotency_key=payload.idempotency_key,
         description=payload.description,
         status=TransactionStatus.COMPLETED,
@@ -380,6 +381,7 @@ async def _validate_and_apply_entries(
         idempotency_key=payload.idempotency_key,
         status_code=200,
         response_body=response_schema.model_dump(mode="json"),
+        owner_id=owner_id,
     )
 
     # Transactional Outbox: write PENDING webhook delivery rows inside this exact same commit
@@ -457,7 +459,7 @@ async def post_transaction(
         await session.rollback()
 
     # Pre-check cached idempotency before acquiring Redis locks (read-only)
-    cached = await lookup_idempotency(session, payload.idempotency_key, request_hash)
+    cached = await lookup_idempotency(session, payload.idempotency_key, request_hash, owner_id=owner_id)
     cached_body = cached.response_body if cached is not None else None
     await session.rollback()
     if cached_body:
@@ -470,6 +472,7 @@ async def post_transaction(
                 session=session,
                 idempotency_key=payload.idempotency_key,
                 request_hash=request_hash,
+                owner_id=owner_id,
             )
             if is_cached and record.response_body:
                 cached_resp = TransactionResponseSchema.model_validate(record.response_body)
@@ -599,7 +602,7 @@ async def reverse_transaction(
 
     # 1. For unscoped callers, fast-path explicit Idempotency-Key replay/mismatch check BEFORE locks
     if idempotency_key and owner_id is None:
-        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash, owner_id=None)
         cached_body = cached.response_body if cached is not None else None
         await session.rollback()
         if cached_body:
@@ -624,7 +627,7 @@ async def reverse_transaction(
     await session.rollback()  # Guarantee zero open Postgres locks while waiting on Redis
 
     if idempotency_key and owner_id is not None:
-        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+        cached = await lookup_idempotency(session, idempotency_key, reversal_request_hash, owner_id=owner_id)
         cached_body = cached.response_body if cached is not None else None
         await session.rollback()
         if cached_body:
@@ -636,7 +639,7 @@ async def reverse_transaction(
         )
     if peek_status != TransactionStatus.COMPLETED:
         if peek_status == TransactionStatus.REVERSED and idempotency_key:
-            rechecked = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+            rechecked = await lookup_idempotency(session, idempotency_key, reversal_request_hash, owner_id=owner_id)
             rechecked_body = rechecked.response_body if rechecked is not None else None
             await session.rollback()
             if rechecked_body:
@@ -667,7 +670,7 @@ async def reverse_transaction(
                 # Check explicit caller idempotency key FIRST under the row lock so a concurrent
                 # same-key retry replays 200 (and mismatched key returns 409) before status=REVERSED.
                 if idempotency_key:
-                    replayed = await lookup_idempotency(session, idempotency_key, reversal_request_hash)
+                    replayed = await lookup_idempotency(session, idempotency_key, reversal_request_hash, owner_id=owner_id)
                     if replayed is not None and replayed.response_body:
                         replayed_resp = TransactionResponseSchema.model_validate(replayed.response_body)
                         await session.rollback()
@@ -693,6 +696,7 @@ async def reverse_transaction(
                     session=session,
                     idempotency_key=effective_key,
                     request_hash=reversal_request_hash,
+                    owner_id=owner_id,
                 )
                 if is_cached and record.response_body:
                     cached_rev_resp = TransactionResponseSchema.model_validate(record.response_body)

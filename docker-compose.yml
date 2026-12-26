@@ -54,13 +54,22 @@ services:
       APP_ENV: ${APP_ENV}
       DEBUG: ${DEBUG}
       SECRET_KEY: ${SECRET_KEY}
+      CREDENTIAL_HASH_SECRET: ${CREDENTIAL_HASH_SECRET:-pulseengine_credential_hash_secret_v1}
+      CREDENTIAL_HASH_PREVIOUS_SECRETS: ${CREDENTIAL_HASH_PREVIOUS_SECRETS:-[]}
+      ALLOW_LEGACY_API_KEY_HASHES: ${ALLOW_LEGACY_API_KEY_HASHES:-true}
       ADMIN_API_KEY: ${ADMIN_API_KEY}
       DATABASE_URL: ${DATABASE_URL}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
       REDIS_URL: ${REDIS_URL}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
+      AUTH_RATE_LIMIT_REQUESTS: ${AUTH_RATE_LIMIT_REQUESTS:-20}
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:-60}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173","http://localhost:8000"]}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-default_webhook_signing_secret_dev}
       ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
       CLERK_JWT_KEY: ${CLERK_JWT_KEY:-}
       CLERK_JWKS_URL: ${CLERK_JWKS_URL:-}
@@ -70,7 +79,7 @@ services:
       - "8000:8000"
     command: >
       sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     networks:
       - pulseengine-net
 
@@ -93,6 +102,7 @@ services:
       REDIS_URL: ${REDIS_URL}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-default_webhook_signing_secret_dev}
       ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
     healthcheck:
