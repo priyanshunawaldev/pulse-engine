@@ -62,6 +62,10 @@ services:
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
       ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
+      CLERK_JWT_KEY: ${CLERK_JWT_KEY:-}
+      CLERK_JWKS_URL: ${CLERK_JWKS_URL:-}
+      CLERK_ISSUER: ${CLERK_ISSUER:-}
+      CLERK_AUDIENCE: ${CLERK_AUDIENCE:-}
     ports:
       - "8000:8000"
     command: >
@@ -85,13 +89,18 @@ services:
       APP_NAME: ${APP_NAME}
       APP_ENV: ${APP_ENV}
       SECRET_KEY: ${SECRET_KEY}
-      ADMIN_API_KEY: ${ADMIN_API_KEY}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
       ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa celery /proc/1/cmdline && celery -A app.workers.celery_app inspect ping -d celery@$$(hostname) --timeout 3 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
     networks:
       - pulseengine-net
 
@@ -110,13 +119,34 @@ services:
       APP_NAME: ${APP_NAME}
       APP_ENV: ${APP_ENV}
       SECRET_KEY: ${SECRET_KEY}
-      ADMIN_API_KEY: ${ADMIN_API_KEY}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
       ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-false}
     command: celery -A app.workers.celery_app beat --loglevel=info
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa celery /proc/1/cmdline"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - pulseengine-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+        VITE_CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
+    container_name: pulseengine-frontend
+    restart: always
+    depends_on:
+      - api
+    ports:
+      - "3000:80"
     networks:
       - pulseengine-net
 

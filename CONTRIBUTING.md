@@ -19,8 +19,8 @@ docker exec pulseengine-postgres psql -U postgres -d postgres -c "CREATE DATABAS
 export DATABASE_URL=postgresql+asyncpg://postgres:<password>@localhost:5432/pulseengine_test
 export REDIS_URL=redis://localhost:6379/15
 export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
-alembic upgrade head
-pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
+.venv/bin/alembic upgrade head
+.venv/bin/pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
 ```
 
 ## Project Structure

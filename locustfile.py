@@ -12,6 +12,7 @@ Auth:
 
 import os
 import random
+import sys
 import threading
 import uuid
 
@@ -21,8 +22,29 @@ _SHARED_LOCK = threading.Lock()
 _SHARED_ACCOUNTS: list[str] = []
 _SHARED_HOT_ACCOUNT: str | None = None
 _SHARED_SINK_ACCOUNT: str | None = None
+_SHARED_WEBHOOK_REGISTERED = False
 _CONTENTION_COUNTS = {"409": 0, "422": 0, "unexpected": 0}
 _CONTENTION_LOCK = threading.Lock()
+
+
+@events.test_start.add_listener
+def on_test_start(environment, **kwargs) -> None:
+    with _CONTENTION_LOCK:
+        for key in _CONTENTION_COUNTS:
+            _CONTENTION_COUNTS[key] = 0
+
+    api_key = os.getenv("PULSEENGINE_API_KEY", "").strip()
+    admin_key = os.getenv("PULSEENGINE_ADMIN_KEY", "").strip()
+    if not api_key and not admin_key:
+        print(
+            "ERROR: Set PULSEENGINE_API_KEY or PULSEENGINE_ADMIN_KEY before running Locust.",
+            file=sys.stderr,
+        )
+        environment.process_exit_code = 1
+        if environment.runner is not None:
+            environment.runner.quit()
+        elif getattr(environment.parsed_options, "headless", False):
+            sys.exit(1)
 
 
 def _record_contention(status_code: int) -> None:
@@ -56,7 +78,7 @@ def _ensure_api_key(client) -> str:
 
 
 def _ensure_profile_accounts(client, headers: dict[str, str], profile: str) -> None:
-    global _SHARED_HOT_ACCOUNT, _SHARED_SINK_ACCOUNT
+    global _SHARED_HOT_ACCOUNT, _SHARED_SINK_ACCOUNT, _SHARED_WEBHOOK_REGISTERED
     with _SHARED_LOCK:
         if profile == "hotspot":
             if _SHARED_HOT_ACCOUNT and _SHARED_SINK_ACCOUNT:
@@ -85,25 +107,24 @@ def _ensure_profile_accounts(client, headers: dict[str, str], profile: str) -> N
                 _SHARED_HOT_ACCOUNT = hot_resp.json()["id"]
                 _SHARED_SINK_ACCOUNT = sink_resp.json()["id"]
         else:
-            if len(_SHARED_ACCOUNTS) >= 100:
-                return
-            needed = 100 - len(_SHARED_ACCOUNTS)
-            for idx in range(needed):
-                acc_resp = client.post(
-                    "/v1/accounts",
-                    json={
-                        "owner_name": f"Locust Pool #{len(_SHARED_ACCOUNTS) + idx}",
-                        "currency": "USD",
-                        "initial_balance": "1000000.0000",
-                    },
-                    headers=headers,
-                    name="/v1/accounts (Pool Setup)",
-                )
-                if acc_resp.status_code == 201:
-                    _SHARED_ACCOUNTS.append(acc_resp.json()["id"])
+            if len(_SHARED_ACCOUNTS) < 100:
+                needed = 100 - len(_SHARED_ACCOUNTS)
+                for idx in range(needed):
+                    acc_resp = client.post(
+                        "/v1/accounts",
+                        json={
+                            "owner_name": f"Locust Pool #{len(_SHARED_ACCOUNTS) + idx}",
+                            "currency": "USD",
+                            "initial_balance": "1000000.0000",
+                        },
+                        headers=headers,
+                        name="/v1/accounts (Pool Setup)",
+                    )
+                    if acc_resp.status_code == 201:
+                        _SHARED_ACCOUNTS.append(acc_resp.json()["id"])
             # Register an active webhook subscription on the first pool account to exercise outbox under load
-            if _SHARED_ACCOUNTS:
-                client.post(
+            if _SHARED_ACCOUNTS and not _SHARED_WEBHOOK_REGISTERED:
+                wh_resp = client.post(
                     "/v1/webhooks",
                     json={
                         "account_id": _SHARED_ACCOUNTS[0],
@@ -113,6 +134,12 @@ def _ensure_profile_accounts(client, headers: dict[str, str], profile: str) -> N
                     headers=headers,
                     name="/v1/webhooks (Pool Setup)",
                 )
+                if wh_resp.status_code in (200, 201, 409):
+                    _SHARED_WEBHOOK_REGISTERED = True
+                else:
+                    raise RuntimeError(
+                        f"Failed to register Locust webhook subscription: {wh_resp.status_code} {wh_resp.text}"
+                    )
 
 
 class LedgerUser(HttpUser):
@@ -210,7 +237,7 @@ class LedgerUser(HttpUser):
                 resp.success()
             elif resp.status_code == 409:
                 _record_contention(409)
-                resp.success()
+                resp.failure(f"Idempotent replay returned 409 Conflict: {resp.text[:200]}")
             else:
                 _record_contention(resp.status_code)
                 resp.failure(f"Unexpected replay status {resp.status_code}: {resp.text[:200]}")
