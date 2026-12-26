@@ -163,23 +163,23 @@ def test_pbkdf2_cryptographic_key_and_secret_derivation(monkeypatch):
     test_key = "pk_live_sec_test_random_entropy_key_12345"
     test_secret = "sec_test_oauth_client_secret_67890"
 
-    # API Key hashing & verification (versioned HMAC-SHA256 and legacy SHA-256)
+    # API Key hashing & verification (versioned HMAC-SHA256; bare unsalted SHA-256 rejected)
     key_hash = hash_api_key(test_key)
     assert key_hash.startswith("hmac_sha256$")
     assert len(key_hash) == len("hmac_sha256$") + 64
     assert len(key_hash) <= 128
     assert verify_api_key(test_key, key_hash) is True
     assert verify_api_key("pk_live_wrong_key", key_hash) is False
-    legacy_key_hash = hashlib.sha256(test_key.encode("utf-8")).hexdigest()
-    assert verify_api_key(test_key, legacy_key_hash) is True
+    bare_sha256_key_hash = hashlib.sha256(test_key.encode("utf-8")).hexdigest()
+    assert verify_api_key(test_key, bare_sha256_key_hash) is False
 
     # Client Secret hashing & verification (versioned format with per-credential salt)
     secret_hash = hash_client_secret(test_secret)
     assert secret_hash.startswith("pbkdf2_sha256$")
     assert verify_client_secret(test_secret, secret_hash) is True
     assert verify_client_secret("sec_wrong_secret", secret_hash) is False
-    legacy_secret_hash = hashlib.sha256(test_secret.encode("utf-8")).hexdigest()
-    assert verify_client_secret(test_secret, legacy_secret_hash) is True
+    bare_sha256_secret_hash = hashlib.sha256(test_secret.encode("utf-8")).hexdigest()
+    assert verify_client_secret(test_secret, bare_sha256_secret_hash) is False
 
     # Rotating SECRET_KEY does not invalidate API keys or client secrets
     monkeypatch.setattr(settings, "SECRET_KEY", "rotated_jwt_secret_key_for_test_0123456789")
@@ -217,9 +217,9 @@ def test_legacy_pbkdf2_secret_deduplication(monkeypatch):
     monkeypatch.setattr(settings, "SECRET_KEY", "dup_secret_value")
 
     hashes = security.api_key_legacy_lookup_hashes("pk_live_dedup_check")
-    # 2 unique secrets -> 2 PBKDF2 calls (+1 bare SHA-256 = 3 hashes)
+    # 2 unique secrets -> 2 PBKDF2 calls -> 2 hashes
     assert len(calls) == 2
-    assert len(hashes) == 3
+    assert len(hashes) == 2
 
 
 @pytest.mark.asyncio

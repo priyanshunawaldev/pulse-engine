@@ -52,10 +52,6 @@ PBKDF2_ITERATIONS = 10_000
 CLIENT_SECRET_VERSION_PREFIX = "pbkdf2_sha256"
 
 
-def _legacy_sha256(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def _dedup_credential_secrets() -> list[str]:
     """Deduplicate active, rotated, and legacy SECRET_KEY values preserving order."""
     return list(
@@ -108,21 +104,20 @@ def api_key_hmac_lookup_hashes(api_key: str) -> list[str]:
 
 def api_key_legacy_lookup_hashes(api_key: str) -> list[str]:
     """
-    Legacy PBKDF2 (deduplicated secrets) + bare SHA-256 lookup candidates.
+    Legacy PBKDF2 lookup candidates (deduplicated across secrets).
     Offload off the event loop via asyncio.to_thread.
     """
     candidates = [
         _pbkdf2_hex(api_key, API_KEY_SALT_PREFIX + secret.encode("utf-8"))
         for secret in _dedup_credential_secrets()
     ]
-    candidates.append(_legacy_sha256(api_key))
     return list(dict.fromkeys(candidates))
 
 
 def api_key_lookup_hashes(api_key: str) -> list[str]:
     """
     Return candidate lookup hashes for an API key across current HMAC-SHA256,
-    rotated HMAC secrets, and (when enabled) legacy PBKDF2/SHA-256 formats.
+    rotated HMAC secrets, and (when enabled) legacy PBKDF2 formats.
     """
     candidates = api_key_hmac_lookup_hashes(api_key)
     if settings.ALLOW_LEGACY_API_KEY_HASHES:
@@ -156,7 +151,7 @@ def hash_client_secret(client_secret: str, salt: bytes | None = None, iterations
 
 
 def verify_client_secret(plain_client_secret: str, hashed_client_secret: str, salt: bytes | None = None) -> bool:
-    """Verify raw client secret against versioned PBKDF2, legacy PBKDF2, or legacy SHA-256 hashes."""
+    """Verify raw client secret against versioned PBKDF2 or legacy PBKDF2 hashes."""
     if hashed_client_secret.startswith(f"{CLIENT_SECRET_VERSION_PREFIX}$"):
         parts = hashed_client_secret.split("$")
         if len(parts) != 4:
@@ -181,7 +176,6 @@ def verify_client_secret(plain_client_secret: str, hashed_client_secret: str, sa
             for prev in settings.CREDENTIAL_HASH_PREVIOUS_SECRETS
         ],
         _pbkdf2_hex(plain_client_secret, CLIENT_SECRET_SALT_PREFIX + settings.SECRET_KEY.encode("utf-8")),
-        _legacy_sha256(plain_client_secret),
     ]
     matched = False
     for candidate in candidates:

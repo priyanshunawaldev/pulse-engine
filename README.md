@@ -222,7 +222,7 @@ The backend suite runs against **real PostgreSQL 16 and Redis 7** and refuses to
 ```bash
 docker compose up -d postgres redis
 export DATABASE_URL=postgresql+asyncpg://postgres:CHANGE_THIS_PASSWORD_IN_PRODUCTION@localhost:5432/pulseengine_test
-export REDIS_URL=redis://localhost:6379/15
+export TEST_REDIS_URL=redis://localhost:6379/15
 export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
 pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
 ruff check app/ tests/ locustfile.py
