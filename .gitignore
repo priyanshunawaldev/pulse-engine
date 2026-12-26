@@ -35,13 +35,25 @@ htmlcov/
 *.db
 *.sqlite3
 
-video/node_modules/
-video/out/
 node_modules/
 
-# Sensitive / local files (never commit to GitHub)
-.env
-!.env.example
+# Local video, audio, and showcase artifacts (do not commit to GitHub)
+out/
+video/
+pulseengine_showcase.html
+scripts/build_master_video.py
+scripts/generate_voiceover.py
+scripts/record_showcase.py
+*.mp4
+*.webm
+*.mp3
+
+# Local logs and editor/agent config
+.claude/
+benchmark_output.log
+server.log
+server.pid
+*.log
 
 # Production secrets template
 .env.production.example
