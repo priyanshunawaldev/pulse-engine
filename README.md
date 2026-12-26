@@ -5,7 +5,7 @@
 [![CI](https://github.com/priyanshunawaldev/pulse-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/priyanshunawaldev/pulse-engine/actions/workflows/ci.yml)
 ![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
 ![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
-![Coverage 93.28%](https://img.shields.io/badge/Coverage-93.28%25-brightgreen)
+![Coverage 93.08%](https://img.shields.io/badge/Coverage-93.08%25-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-lightgrey)
 
 [Quickstart](#quickstart) · [How It Works](#how-it-works) · [Benchmarks](#measured-load-tests--zero-drift-audit) · [Postmortem](#honest-postmortem) · [API](#api-endpoints)
@@ -19,12 +19,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/console-audit-drawer.png" alt="Ledger Audit Trail Drawer" />
+      <a href="docs/console-audit-drawer.png"><img src="docs/console-audit-drawer.png" alt="Ledger Audit Trail Drawer" /></a>
       <br />
       <sub><strong>Immutable Account Audit Drawer</strong> (<code>/app/accounts</code>): chronological <code>DEBIT</code>/<code>CREDIT</code> ledger entries with running balance snapshots across transfers and reversals.</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/console-webhooks.png" alt="Webhooks &amp; DLQ Inspector" />
+      <a href="docs/console-webhooks.png"><img src="docs/console-webhooks.png" alt="Webhooks &amp; DLQ Inspector" /></a>
       <br />
       <sub><strong>Transactional Outbox &amp; DLQ Inspector</strong> (<code>/app/webhooks</code>): Celery delivery tracking with 3 retry attempts and automatic Dead-Letter Queue (<code>DLQ</code>) transitions.</sub>
     </td>
@@ -38,10 +38,10 @@
 ```mermaid
 flowchart LR
     Client["App / Web Console"] --> API["FastAPI API"]
-    API --> Redis["Redis 7\n(rate limits, locks, queue)"]
-    API --> PG["PostgreSQL 16\n(accounts, entries, outbox)"]
-    Redis --> Worker["Celery Worker\n(leased webhooks)"]
-    Beat["Celery Beat\n(30s relay + nightly audit)"] --> PG
+    API --> Redis["Redis 7<br/>(rate limits, locks, queue)"]
+    API --> PG["PostgreSQL 16<br/>(accounts, entries, outbox)"]
+    Redis --> Worker["Celery Worker<br/>(leased webhooks)"]
+    Beat["Celery Beat<br/>(30s relay + nightly audit)"] --> PG
     Worker --> Hook["Webhook Receiver"]
 ```
 
@@ -169,7 +169,7 @@ LOCUST_PROFILE=mixed PULSEENGINE_ADMIN_KEY="$ADMIN_API_KEY" \
 ### Security Controls
 
 - **Fail-closed provisioning (`X-Admin-Key`):** `POST /v1/auth/api-keys` and `POST /v1/auth/clients` require `ADMIN_API_KEY` (>= 32 non-whitespace characters) verified with `secrets.compare_digest` — returning `503` if unconfigured and `401` on invalid credentials.
-- **Machine & Console Authentication:** High-entropy API keys (`X-API-Key`) use versioned keyed `HMAC-SHA256` (`hmac_sha256$<hex>` via `CREDENTIAL_HASH_SECRET`, with optional off-event-loop legacy fallback via `ALLOW_LEGACY_API_KEY_HASHES`). OAuth client secrets use per-credential salted `PBKDF2-HMAC-SHA256` (10,000 iterations) to mint `HS256` JWTs. Optional Clerk `RS256` verification (`CLERK_ISSUER` + `CLERK_JWT_KEY` or `CLERK_JWKS_URL`) adds tenant-scoped access for `/app/*`.
+- **Machine & Console Authentication:** High-entropy API keys (`X-API-Key`) use versioned keyed `HMAC-SHA256` (`hmac_sha256$<hex>` via `CREDENTIAL_HASH_SECRET`, with optional off-event-loop legacy PBKDF2 fallback via `ALLOW_LEGACY_API_KEY_HASHES`). OAuth client secrets use per-credential salted `PBKDF2-HMAC-SHA256` (10,000 iterations) to mint HMAC JWTs (`JWT_ALGORITHM`, default `HS256`; supports `HS256`/`HS384`/`HS512`). Optional Clerk `RS256` verification (`CLERK_ISSUER` + `CLERK_JWT_KEY` or `CLERK_JWKS_URL`) adds tenant-scoped access for `/app/*`.
 - **Token-Bucket Rate Limiting:** Atomic Redis Lua token bucket enforces `1000` req/`60s` per principal on API routes and `20` req/`60s` per client IP on `/v1/auth/token` and `/v1/auth/refresh`, failing open with warning logs if Redis is unreachable.
 - **SSRF Protection:** Webhook targets validate syntax, forbid private/loopback/metadata IPs, and perform async DNS resolution checks against DNS rebinding (`ALLOW_PRIVATE_WEBHOOK_URLS=false` by default).
 
@@ -234,7 +234,7 @@ Frontend unit & component tests:
 cd frontend && npm test -- --run
 ```
 
-- **Latest verified backend run:** `88 passed`, `93.28%` coverage (`1,541 / 1,652` lines), `ruff check app/ tests/ locustfile.py` clean.
+- **Latest verified backend run (CI):** `88 passed`, `93.08%` coverage (`1,547 / 1,662` lines), `ruff check app/ tests/ locustfile.py` clean.
 - **Latest verified frontend run:** `5 test files, 15 passed` (`vitest --run`).
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local environment setup, Alembic round-trip checks, and PR guidelines.
 - **License:** MIT
