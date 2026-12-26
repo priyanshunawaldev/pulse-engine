@@ -1,125 +1,127 @@
 # PulseEngine
 
-A backend money ledger that moves funds between accounts safely — so balances never break, retries never double-charge, and crashes never lose alerts.
+**A distributed double-entry money ledger built on Python 3.14, FastAPI, PostgreSQL 16, Redis 7, Celery, and an optional React console — engineered so balances never drift, retries never double-charge, and crashes never drop webhooks.**
 
-Built with Python 3.14, FastAPI, SQLAlchemy 2.0 (async), PostgreSQL 16, Redis 7, Celery, Docker, and an optional React console.
+[![CI](https://github.com/priyanshunawaldev/pulse-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/priyanshunawaldev/pulse-engine/actions/workflows/ci.yml)
+![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
+![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Coverage 93.28%](https://img.shields.io/badge/Coverage-93.28%25-brightgreen)
+![License: MIT](https://img.shields.io/badge/License-MIT-lightgrey)
+
+[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Benchmarks](#measured-load-tests--zero-drift-audit) · [Postmortem](#honest-postmortem) · [API](#api-endpoints)
 
 ---
 
-## Install & Run
+![PulseEngine Transactions Composer](docs/console-transactions.png)
 
-You need [Docker](https://docs.docker.com/get-docker/) (with Docker Compose).
+*Live React console (`/app/transactions`): `BigInt` 4-decimal Double-Entry Journal Composer enforcing `Net Sum === 0.0000` with pinned `idempotency_key` replay/regeneration controls and `COMPLETED` / `REVERSED` ledger rows.*
 
-```bash
-# 1. Get the code and copy the settings template
-git clone https://github.com/priyanshunawaldev/pulse-engine.git
-cd pulse-engine
-cp .env.example .env
-
-# 2. Generate strong random secrets (paste them into .env)
-python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
-python -c "import secrets; print('ADMIN_API_KEY=' + secrets.token_urlsafe(32))"
-python -c "import secrets; print('WEBHOOK_SECRET=' + secrets.token_urlsafe(32))"
-# Also set POSTGRES_PASSWORD and put that same password inside DATABASE_URL
-
-# 3. Start everything
-docker compose up --build -d
-
-# 4. Check that the API, database, and Redis are healthy
-curl -i http://localhost:8000/health/ready
-```
-
-When it is running:
-- **API:** `http://localhost:8000` (interactive docs at `http://localhost:8000/docs`)
-- **Web console:** `http://localhost:3000`
-- **Services started (6):** `api` (FastAPI), `frontend` (React), `postgres` (PostgreSQL 16), `redis` (Redis 7), `celery-worker` (sends webhooks), and `celery-beat` (scheduled checks).
-
-> Never commit your `.env` file. It is already listed in `.gitignore`.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/console-audit-drawer.png" alt="Ledger Audit Trail Drawer" />
+      <br />
+      <sub><strong>Immutable Account Audit Drawer</strong> (<code>/app/accounts</code>): chronological <code>DEBIT</code>/<code>CREDIT</code> ledger entries with running balance snapshots across transfers and reversals.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/console-webhooks.png" alt="Webhooks &amp; DLQ Inspector" />
+      <br />
+      <sub><strong>Transactional Outbox &amp; DLQ Inspector</strong> (<code>/app/webhooks</code>): Celery delivery tracking with 3 retry attempts and automatic Dead-Letter Queue (<code>DLQ</code>) transitions.</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## How It Works
 
-Moving money in software is tricky when many requests arrive at the same time or the network drops halfway through. Here are the five rules PulseEngine enforces — in plain English, plus the exact engineering behind each one.
-
 ```mermaid
 flowchart LR
-    Client["App / Client"] --> API["FastAPI API"]
+    Client["App / Web Console"] --> API["FastAPI API"]
     API --> Redis["Redis 7\n(rate limits, locks, queue)"]
     API --> PG["PostgreSQL 16\n(accounts, entries, outbox)"]
-    Redis --> Worker["Celery Worker\n(signed webhooks)"]
-    Beat["Celery Beat\n(relay + nightly audit)"] --> PG
+    Redis --> Worker["Celery Worker\n(leased webhooks)"]
+    Beat["Celery Beat\n(30s relay + nightly audit)"] --> PG
     Worker --> Hook["Webhook Receiver"]
 ```
 
-1. **Every move must add up to zero (Double-Entry Bookkeeping)**
-   Like a careful accountant's notebook, taking \$25 from Alice must always mean adding \$25 to Bob. Amounts are stored as exact fixed-point decimals (`NUMERIC(18, 4)`) so there are no rounding errors. Database rules block negative balances, and posted entries are never edited — mistakes are fixed with a mirror reversal transaction.
-
-2. **Sending the same request twice never charges twice (Idempotency)**
-   Every transfer carries an `idempotency_key` in the request body. Postgres records it with `INSERT ... ON CONFLICT DO NOTHING`: repeating the same request returns the original result, while reusing the key with different data is rejected (`422`). In-flight duplicates get `409 Conflict`. Reversals also accept an optional `Idempotency-Key` header.
-
-3. **Two transfers crossing paths never freeze (Ordered Locking)**
-   If Alice pays Bob at the exact same moment Bob pays Alice, a naive system can deadlock. PulseEngine sorts the account IDs in ascending UUID order before locking them. It tries Redis locks first and safely falls back ("fails open") to PostgreSQL `SELECT ... FOR UPDATE` row locks inside a single short database transaction if Redis goes down.
-
-4. **Alerts never vanish if a server crashes (Transactional Webhook Outbox)**
-   Webhook jobs are saved in the *same* database commit as the payment, so a crash right after payment cannot drop an event. A Celery worker claims each row with a 60-second lease, sends it with an `X-PulseEngine-Signature: sha256=<hex>` HMAC header, retries temporary failures (`408`, `429`, `5xx`, or network errors) after `5s`, `30s`, and `120s`, and moves permanent `4xx` errors or exhausted retries to `DLQ`. Celery Beat scans every 30 seconds (`FOR UPDATE SKIP LOCKED`) to recover stalled jobs.
-
-5. **Nightly safety check — never silent fixes (Audit-Only Reconciliation)**
-   Every night at `02:00 UTC`, a scheduled job compares each account's current balance to the sum of all its past entries. If anything ever disagrees, it writes a `DISCREPANCY` audit row for humans to review. It never edits balances automatically.
+| Invariant | How It's Enforced | Failure Mode Prevented |
+|---|---|---|
+| **Double-Entry Zero-Sum** | `NUMERIC(18, 4)` fixed-point decimals, `sum(entries) == 0`, non-negative balance guard, and append-only entries fixed by mirror reversals | Floating-point rounding drift, unbalanced moves, negative balances, edited history |
+| **DB-Backed Idempotency** | `INSERT ... ON CONFLICT DO NOTHING` + SHA-256 request hash; `200` cached replay, `409` in-flight duplicate, `422` payload mismatch on transfers (`409` on reversals) | Double charges from client retries, concurrent duplicates, or key reuse |
+| **Ordered Locking + Fail-Open** | Account UUIDs locked in ascending order; Redis locks acquired outside DB transactions with fallback to PostgreSQL `SELECT ... FOR UPDATE` row locks | Cross-account deadlocks (`A → B` vs `B → A`), pool pinning, or downtime during Redis outages |
+| **Transactional Outbox + Lease/DLQ** | Pending webhook rows inserted in the same commit as the payment; 60s worker lease, `X-PulseEngine-Signature: sha256=<hex>`, retries (`5s`, `30s`, `120s`) on `408`/`429`/`5xx`, `FOR UPDATE SKIP LOCKED` 30s Beat relay, permanent `4xx` to `DLQ` | Dropped alerts on mid-crash, duplicate worker claims, or stuck `PROCESSING` rows |
+| **Audit-Only Reconciliation** | Daily Celery Beat job at `02:00 UTC` checks `account.balance` against `initial_balance + SUM(entries)` and logs `MATCHED` or `DISCREPANCY_ALERT` audit rows | Silent ledger drift or unapproved automated balance edits |
 
 ---
 
-## Security & Access
+## Quickstart
 
-- **Admin-gated setup:** Creating API keys (`POST /v1/auth/api-keys`) or OAuth clients (`POST /v1/auth/clients`) requires `X-Admin-Key`. If `ADMIN_API_KEY` is missing or shorter than 32 non-whitespace characters, those endpoints return `503`. Missing or wrong keys return `401`.
-- **Two login styles for machines, optional Clerk login for humans:** Use `X-API-Key` or JWT Bearer tokens (`POST /v1/auth/token`) for backend services. High-entropy API keys are stored using versioned keyed `HMAC-SHA256` (`hmac_sha256$<hex>`) with `CREDENTIAL_HASH_SECRET` (optional legacy PBKDF2 fallback runs off the event loop via `ALLOW_LEGACY_API_KEY_HASHES`). OAuth client secrets use salted `PBKDF2-HMAC-SHA256` (10,000 iterations). All checks use constant-time comparison, and optional Clerk RS256 config enables tenant-scoped access to the web console (`/app/*`).
-- **Rate limiting:** Atomic Redis token bucket — default `1000` requests per `60s` for API traffic and `20` per `60s` on auth token endpoints (fails open with warning logs if Redis is unreachable).
-- **SSRF protection:** Webhook URLs pointing to private/internal IP ranges are blocked by default (`ALLOW_PRIVATE_WEBHOOK_URLS=false`).
+Requires [Docker](https://docs.docker.com/get-docker/) with Docker Compose. `.env.example` is preconfigured with Docker service hostnames (`postgres`, `redis`) and matching local defaults so you can boot immediately.
 
-### Quick Example: Create an API Key
+### Step 1: Clone & create `.env`
 
 ```bash
-export ADMIN_API_KEY="<your-admin-key-from-.env>"
-
-curl -X POST http://localhost:8000/v1/auth/api-keys \
-  -H "Content-Type: application/json" \
-  -H "X-Admin-Key: $ADMIN_API_KEY" \
-  -d '{"name": "My App"}'
+git clone https://github.com/priyanshunawaldev/pulse-engine.git
+cd pulse-engine
+cp .env.example .env
 ```
 
+Before deploying outside local testing, generate fresh secrets and update `SECRET_KEY`, `ADMIN_API_KEY`, `WEBHOOK_SECRET`, and matching `POSTGRES_PASSWORD` / `DATABASE_URL` values in `.env`:
+
+```bash
+python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48)); print('ADMIN_API_KEY=' + secrets.token_urlsafe(32)); print('WEBHOOK_SECRET=' + secrets.token_urlsafe(32))"
+```
+
+### Step 2: Start the Docker Compose stack
+
+```bash
+docker compose up --build -d
+```
+
+Starts 6 services: `api` (FastAPI on `:8000`), `frontend` (React console on `:3000`), `postgres` (PostgreSQL 16), `redis` (Redis 7), `celery-worker` (webhook dispatcher), and `celery-beat` (outbox relay + nightly audit). Interactive API docs run at `http://localhost:8000/docs`.
+
+### Step 3: Verify readiness
+
+```bash
+curl -i http://localhost:8000/health/ready
+```
+
+### 60-Second API Walkthrough
+
+Run these commands after `/health/ready` returns `200 OK` (reads `ADMIN_API_KEY` from `.env`):
+
+```bash
+export ADMIN_API_KEY=$(grep '^ADMIN_API_KEY=' .env | cut -d= -f2-)
+
+API_KEY=$(curl -s -X POST http://localhost:8000/v1/auth/api-keys \
+  -H "Content-Type: application/json" -H "X-Admin-Key: $ADMIN_API_KEY" \
+  -d '{"name": "quickstart"}' | python -c "import sys, json; print(json.load(sys.stdin)['api_key'])")
+
+ALICE=$(curl -s -X POST http://localhost:8000/v1/accounts \
+  -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" \
+  -d '{"owner_name": "Alice", "currency": "USD", "initial_balance": "100.0000"}' | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
+
+BOB=$(curl -s -X POST http://localhost:8000/v1/accounts \
+  -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" \
+  -d '{"owner_name": "Bob", "currency": "USD", "initial_balance": "50.0000"}' | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
+
+PAYLOAD="{\"idempotency_key\": \"qs_transfer_001\", \"description\": \"Quickstart transfer\", \"entries\": [{\"account_id\": \"$ALICE\", \"amount\": \"-25.0000\", \"entry_type\": \"DEBIT\"}, {\"account_id\": \"$BOB\", \"amount\": \"25.0000\", \"entry_type\": \"CREDIT\"}]}"
+
+curl -s -X POST http://localhost:8000/v1/transactions \
+  -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" -d "$PAYLOAD"
+
+curl -s -X POST http://localhost:8000/v1/transactions \
+  -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" -d "$PAYLOAD"
+```
+
+The second `POST /v1/transactions` returns the exact original transaction (`id`, `$75.0000` / `$75.0000` balances) without debiting Alice a second time.
+
 ---
 
-## API Endpoints
+## Measured Load Tests & Zero-Drift Audit
 
-Full interactive schemas are at `http://localhost:8000/docs` when the server is running.
-
-| Area | Method | Path | What it does |
-|---|---|---|---|
-| **Health** | `GET` | `/health/live` | Checks that the API process is alive |
-| | `GET` | `/health/ready` | Checks PostgreSQL and Redis connections |
-| **Auth** | `POST` | `/v1/auth/api-keys` | Create an API key (needs `X-Admin-Key`) |
-| | `POST` | `/v1/auth/clients` | Register OAuth client credentials (needs `X-Admin-Key`) |
-| | `POST` | `/v1/auth/token` | Exchange client credentials for JWT tokens |
-| | `POST` | `/v1/auth/refresh` | Refresh an expired access token |
-| **Accounts** | `POST` | `/v1/accounts` | Open a new account |
-| | `GET` | `/v1/accounts` | List accounts (cursor pagination) |
-| | `GET` | `/v1/accounts/{account_id}` | View one account and its balance |
-| | `PATCH` | `/v1/accounts/{account_id}/close` | Close an account (soft close) |
-| | `GET` | `/v1/accounts/{account_id}/ledger` | View an account's entry history |
-| **Transactions** | `POST` | `/v1/transactions` | Post a balanced transfer (`idempotency_key` in body) |
-| | `GET` | `/v1/transactions` | List transactions (cursor pagination) |
-| | `GET` | `/v1/transactions/{transaction_id}` | View a transaction and its entries |
-| | `POST` | `/v1/transactions/{transaction_id}/reverse` | Post a mirror reversal (optional `Idempotency-Key` header) |
-| **Webhooks** | `POST` | `/v1/webhooks` | Subscribe an HTTPS endpoint to events |
-| | `GET` | `/v1/webhooks` | List webhook subscriptions |
-| | `DELETE` | `/v1/webhooks/{subscription_id}` | Deactivate a subscription |
-| | `GET` | `/v1/webhooks/{subscription_id}/deliveries` | Inspect delivery history and `DLQ` rows |
-
----
-
-## Measured Load Test Results
-
-Tested with `locustfile.py` against the Docker Compose stack (PostgreSQL 16, Redis 7, Uvicorn `--workers 4`, Celery `--concurrency=4`) on Docker Desktop WSL2 (8 vCPUs, 2.81 GiB RAM).
+Measured with `locustfile.py` against the Docker Compose stack (PostgreSQL 16 with `DB_POOL_SIZE=10` / `DB_MAX_OVERFLOW=5`, Redis 7, Uvicorn `--workers 4`, Celery `--concurrency=4`) on Docker Desktop WSL2 (8 vCPUs, 2.81 GiB RAM):
 
 | Test profile | Commit | Duration | Users | Requests | Failures | RPS | p50 | p95 | p99 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -128,63 +130,111 @@ Tested with `locustfile.py` against the Docker Compose stack (PostgreSQL 16, Red
 | **Hotspot** (before: PBKDF2 + 20/10 pool) | `fb44f31` | 60s | 25 | 2,192 | 26 (1.19%)* | 37.09 | 120ms | 2,900ms | 5,100ms |
 | **Hotspot** (after: HMAC + 10/5 pool) | `12ec74d` | 60s | 25 | 1,690 | 37 (2.19%)* | 28.85 | 140ms | 4,000ms | 5,100ms |
 
-*\*All failures in both hotspot runs were clean `503` backpressure responses from the 5-second distributed lock timeout — zero `500` errors and zero deadlocks. Moving high-entropy API keys from synchronous PBKDF2 to keyed HMAC-SHA256 nearly doubled mixed-pool throughput (+83.5% RPS) and cut p95/p99 latency in half; a single contested account pair remains bounded by lock serialization.*
+*\*All failures in both hotspot runs were clean `503` backpressure responses from the 5-second distributed lock timeout — zero `500` errors and zero deadlocks. Moving API-key lookup from synchronous PBKDF2 to keyed `HMAC-SHA256` increased mixed-pool throughput by 83.5% and halved p95/p99 latency; single hot account pairs remain bounded by lock serialization.*
 
-After the load tests, a full PostgreSQL check across `306` accounts, `10,018` transactions, `20,036` ledger entries, and `131` webhook deliveries (all `DLQ` against `.invalid`) found **`0` balance mismatches, `0` unbalanced transactions, `0` negative balances, `0` double reversals, `0` reversal-of-reversal rows, `0` missing outbox rows, and `0` orphan `PROCESSING` idempotency records** (`31` active PostgreSQL connections).
-
-To run the load test yourself:
+**Post-load PostgreSQL zero-drift audit** across `306` accounts, `10,018` transactions, `20,036` ledger entries, and `131` webhook deliveries (`DLQ` against `.invalid`) with `31` active PostgreSQL connections:
+1. **`0`** account balance mismatches vs. entry sums
+2. **`0`** unbalanced transactions (`SUM(amount) != 0`)
+3. **`0`** negative balances (`balance < 0`)
+4. **`0`** double reversals or reversal-of-reversal rows
+5. **`0`** missing webhook outbox rows or orphan `PROCESSING` idempotency records
 
 ```bash
-export ADMIN_API_KEY="<your-admin-key-from-.env>"
+export ADMIN_API_KEY=$(grep '^ADMIN_API_KEY=' .env | cut -d= -f2-)
 LOCUST_PROFILE=mixed PULSEENGINE_ADMIN_KEY="$ADMIN_API_KEY" \
   locust -f locustfile.py --headless --users 25 --spawn-rate 5 --run-time 60s --host http://127.0.0.1:8000
 ```
 
+<details>
+<summary>API Invariant Verification Screenshot (SQLite + FakeRedis concurrency &amp; idempotency capture)</summary>
+
+![PulseEngine Live API Safety Checks](docs/screenshot.png)
+
+*Real FastAPI responses across four invariant checks: balanced double-entry transfer, duplicate/tampered idempotency replay, admin key and double-refund protection, and 10 concurrent `$20` debits against a `$100` balance (zero overdraft).*
+
+</details>
+
 ---
 
-## Lessons Learned & Honest Postmortem
+## Honest Postmortem
 
-An earlier version of this project had "passing" tests only because they ran against fake in-memory databases (`SQLite` + `fakeredis`). Once audited on real PostgreSQL 16 and Redis 7, real bugs showed up — including double reversals after a mid-crash and missing authentication on key-creation endpoints.
-
-Read the full write-up (including AI-assistance disclosure and before/after test output) in [docs/what-my-ai-agent-called-complete.md](docs/what-my-ai-agent-called-complete.md).
+> An earlier version of PulseEngine had 70 "passing" tests only because `tests/conftest.py` silently ran against in-memory SQLite and `fakeredis`. Testing against real PostgreSQL 16 and Redis 7 exposed mid-crash double reversals, unauthenticated API-key creation, lost post-commit webhook events, and cross-session deadlocks.
+>
+> Read the full reproduction, AI-assistance disclosure, and before/after test output in [docs/what-my-ai-agent-called-complete.md](docs/what-my-ai-agent-called-complete.md).
 
 ---
 
-## Test
+## Security, Scope & Non-Goals
 
-The backend test suite runs against **real PostgreSQL 16 and Redis 7** (it refuses to wipe any database whose name does not end in `_test`).
+### Security Controls
+
+- **Fail-closed provisioning (`X-Admin-Key`):** `POST /v1/auth/api-keys` and `POST /v1/auth/clients` require `ADMIN_API_KEY` (>= 32 non-whitespace characters) verified with `secrets.compare_digest` — returning `503` if unconfigured and `401` on invalid credentials.
+- **Machine & Console Authentication:** High-entropy API keys (`X-API-Key`) use versioned keyed `HMAC-SHA256` (`hmac_sha256$<hex>` via `CREDENTIAL_HASH_SECRET`, with optional off-event-loop legacy fallback via `ALLOW_LEGACY_API_KEY_HASHES`). OAuth client secrets use per-credential salted `PBKDF2-HMAC-SHA256` (10,000 iterations) to mint `HS256` JWTs. Optional Clerk `RS256` verification (`CLERK_ISSUER` + `CLERK_JWT_KEY` or `CLERK_JWKS_URL`) adds tenant-scoped access for `/app/*`.
+- **Token-Bucket Rate Limiting:** Atomic Redis Lua token bucket enforces `1000` req/`60s` per principal on API routes and `20` req/`60s` per client IP on `/v1/auth/token` and `/v1/auth/refresh`, failing open with warning logs if Redis is unreachable.
+- **SSRF Protection:** Webhook targets validate syntax, forbid private/loopback/metadata IPs, and perform async DNS resolution checks against DNS rebinding (`ALLOW_PRIVATE_WEBHOOK_URLS=false` by default).
+
+### Explicit Non-Goals & Known Limits
+
+- **Not a PCI-DSS card processor or external payment rail:** PulseEngine manages internal double-entry accounts and balances; it does not connect to card networks, ACH, or wire rails.
+- **At-least-once webhook delivery:** If a Celery worker crashes mid-HTTP request and its 60s lease expires, another worker may retry delivery; webhook consumers should deduplicate on `X-PulseEngine-Delivery-ID`.
+- **Single-region PostgreSQL + Redis topology:** Strong consistency via row locks trades multi-region active-active writes for strict zero-drift accounting; heavily contended single-account pairs return `503` backpressure once the 5s lock wait expires.
+- **Optional Clerk console gate:** The `/app/*` web console requires `VITE_CLERK_PUBLISHABLE_KEY` and backend Clerk configuration; without Clerk configured, `/app/*` displays a configuration notice while the full backend API operates via `X-API-Key` or OAuth JWTs.
+
+---
+
+## API Endpoints
+
+Interactive OpenAPI schemas are served at `http://localhost:8000/docs` when running locally.
+
+<details>
+<summary>Full API Reference (19 endpoints)</summary>
+
+| Area | Method | Path | What it does |
+|---|---|---|---|
+| **Health** | `GET` | `/health/live` | Liveness check for the API process |
+| | `GET` | `/health/ready` | Readiness check verifying PostgreSQL and Redis |
+| **Auth** | `POST` | `/v1/auth/api-keys` | Create an `HMAC-SHA256` hashed API key (`X-Admin-Key`) |
+| | `POST` | `/v1/auth/clients` | Register OAuth client credentials (`X-Admin-Key`) |
+| | `POST` | `/v1/auth/token` | Exchange client credentials for `HS256` JWT tokens |
+| | `POST` | `/v1/auth/refresh` | Rotate access and refresh tokens |
+| **Accounts** | `POST` | `/v1/accounts` | Open a new ledger account |
+| | `GET` | `/v1/accounts` | List accounts (UUIDv7 cursor pagination) |
+| | `GET` | `/v1/accounts/{account_id}` | Fetch one account and its current balance |
+| | `PATCH` | `/v1/accounts/{account_id}/close` | Soft-close an account (preserves audit trail) |
+| | `GET` | `/v1/accounts/{account_id}/ledger` | View paginated ledger entries and running balances |
+| **Transactions** | `POST` | `/v1/transactions` | Post a balanced transfer (`idempotency_key` in body) |
+| | `GET` | `/v1/transactions` | List transactions (UUIDv7 cursor pagination) |
+| | `GET` | `/v1/transactions/{transaction_id}` | Fetch a transaction and its ledger entries |
+| | `POST` | `/v1/transactions/{transaction_id}/reverse` | Post a mirror reversal (optional `Idempotency-Key` header) |
+| **Webhooks** | `POST` | `/v1/webhooks` | Subscribe an HTTPS URL to ledger events |
+| | `GET` | `/v1/webhooks` | List webhook subscriptions (secrets masked) |
+| | `DELETE` | `/v1/webhooks/{subscription_id}` | Deactivate a webhook subscription |
+| | `GET` | `/v1/webhooks/{subscription_id}/deliveries` | Inspect delivery attempts and `DLQ` rows |
+
+</details>
+
+---
+
+## Testing, Contributing & License
+
+The backend suite runs against **real PostgreSQL 16 and Redis 7** and refuses to truncate any database whose name does not end in `_test`.
 
 ```bash
-# Start Postgres and Redis if they are not already running
 docker compose up -d postgres redis
-
-# Run backend tests (requires a *_test database)
-export DATABASE_URL=postgresql+asyncpg://postgres:<password>@localhost:5432/pulseengine_test
+export DATABASE_URL=postgresql+asyncpg://postgres:CHANGE_THIS_PASSWORD_IN_PRODUCTION@localhost:5432/pulseengine_test
 export REDIS_URL=redis://localhost:6379/15
 export ADMIN_API_KEY=your_test_admin_key_at_least_32_characters_long
 pytest tests/ -v --cov=app --cov-fail-under=90 --cov-report=term-missing
+ruff check app/ tests/ locustfile.py
 ```
 
-Latest verified backend run (Python 3.14.8, PostgreSQL 16, Redis 7): **`88 passed`**, **`93.28%` coverage**, `ruff check app/ tests/ locustfile.py` clean.
-
-To run the frontend tests:
+Frontend unit & component tests:
 
 ```bash
 cd frontend && npm test -- --run
 ```
 
-Latest verified frontend run: **`5` test files, `15 passed`**.
-
----
-
-## Screenshot
-
-![PulseEngine Live API Safety Checks](docs/screenshot.png)
-
-*Real responses captured from the FastAPI ledger engine across four scenarios: balanced double-entry transfer, duplicate/tampered idempotency replay, admin key & double-refund protection, and 10 simultaneous `$20` debits against a `$100` balance (zero overdraft).*
-
----
-
-## License
-
-MIT
+- **Latest verified backend run:** `88 passed`, `93.28%` coverage (`1,541 / 1,652` lines), `ruff check app/ tests/ locustfile.py` clean.
+- **Latest verified frontend run:** `5 test files, 15 passed` (`vitest --run`).
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local environment setup, Alembic round-trip checks, and PR guidelines.
+- **License:** MIT
