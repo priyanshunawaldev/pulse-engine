@@ -20,7 +20,12 @@ cp .env.example .env
 python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
 python -c "import secrets; print('ADMIN_API_KEY=' + secrets.token_urlsafe(32))"
 python -c "import secrets; print('WEBHOOK_SECRET=' + secrets.token_urlsafe(32))"
-# Also set POSTGRES_PASSWORD and put that same password inside DATABASE_URL
+# Also set POSTGRES_PASSWORD, put that same password inside DATABASE_URL,
+# and change localhost to the Docker Compose service names in .env:
+#   DATABASE_URL=postgresql+asyncpg://postgres:<password>@postgres:5432/pulseengine
+#   REDIS_URL=redis://redis:6379/0
+#   CELERY_BROKER_URL=redis://redis:6379/1
+#   CELERY_RESULT_BACKEND=redis://redis:6379/2
 
 # 3. Start everything
 docker compose up --build -d
