@@ -163,9 +163,11 @@ def test_pbkdf2_cryptographic_key_and_secret_derivation(monkeypatch):
     test_key = "pk_live_sec_test_random_entropy_key_12345"
     test_secret = "sec_test_oauth_client_secret_67890"
 
-    # API Key hashing & verification (fits String(64) and supports legacy SHA-256)
+    # API Key hashing & verification (versioned HMAC-SHA256 and legacy SHA-256)
     key_hash = hash_api_key(test_key)
-    assert len(key_hash) == 64
+    assert key_hash.startswith("hmac_sha256$")
+    assert len(key_hash) == len("hmac_sha256$") + 64
+    assert len(key_hash) <= 128
     assert verify_api_key(test_key, key_hash) is True
     assert verify_api_key("pk_live_wrong_key", key_hash) is False
     legacy_key_hash = hashlib.sha256(test_key.encode("utf-8")).hexdigest()
@@ -184,12 +186,90 @@ def test_pbkdf2_cryptographic_key_and_secret_derivation(monkeypatch):
     assert verify_api_key(test_key, key_hash) is True
     assert verify_client_secret(test_secret, secret_hash) is True
 
-    # Custom salt verification
+    # Rotating CREDENTIAL_HASH_SECRET via CREDENTIAL_HASH_PREVIOUS_SECRETS keeps old HMAC keys valid
+    old_secret = settings.CREDENTIAL_HASH_SECRET
+    monkeypatch.setattr(settings, "CREDENTIAL_HASH_SECRET", "new_credential_hash_secret_for_test_99999")
+    monkeypatch.setattr(settings, "CREDENTIAL_HASH_PREVIOUS_SECRETS", [old_secret])
+    assert verify_api_key(test_key, key_hash) is True
+
+    # Custom salt verification retains explicit-salt PBKDF2 derivation
     custom_salt = b"test_dedicated_salt_bytes_12345"
     custom_hash = hash_api_key(test_key, salt=custom_salt)
     assert custom_hash != key_hash
     assert verify_api_key(test_key, custom_hash, salt=custom_salt) is True
     assert verify_api_key(test_key, custom_hash) is False
+
+
+def test_legacy_pbkdf2_secret_deduplication(monkeypatch):
+    from app.core import security
+    from app.core.config import settings
+
+    calls: list[bytes] = []
+    orig_pbkdf2 = security._pbkdf2_hex
+
+    def spy_pbkdf2(value: str, salt: bytes, iterations: int = security.PBKDF2_ITERATIONS) -> str:
+        calls.append(salt)
+        return orig_pbkdf2(value, salt, iterations=iterations)
+
+    monkeypatch.setattr(security, "_pbkdf2_hex", spy_pbkdf2)
+    monkeypatch.setattr(settings, "CREDENTIAL_HASH_SECRET", "dup_secret_value")
+    monkeypatch.setattr(settings, "CREDENTIAL_HASH_PREVIOUS_SECRETS", ["dup_secret_value", "other_secret"])
+    monkeypatch.setattr(settings, "SECRET_KEY", "dup_secret_value")
+
+    hashes = security.api_key_legacy_lookup_hashes("pk_live_dedup_check")
+    # 2 unique secrets -> 2 PBKDF2 calls (+1 bare SHA-256 = 3 hashes)
+    assert len(calls) == 2
+    assert len(hashes) == 3
+
+
+@pytest.mark.asyncio
+async def test_api_key_fast_path_legacy_flag_and_max_length(
+    client: httpx.AsyncClient,
+    test_db,
+    monkeypatch,
+):
+    from app.api import deps
+    from app.core import security
+    from app.core.config import settings
+    from app.models.auth import APIKeyRecord
+    from tests.conftest import TEST_API_KEY
+
+    # 1. Oversized key (>256 chars) is rejected immediately before any hashing or DB lookup
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Hashing must not run for oversized X-API-Key")
+
+    with monkeypatch.context() as m:
+        m.setattr(deps, "api_key_hmac_lookup_hashes", fail_if_called)
+        m.setattr(deps, "api_key_legacy_lookup_hashes", fail_if_called)
+        m.setattr(security, "_hmac_api_key", fail_if_called)
+        oversized = await client.get("/v1/accounts", headers={"X-API-Key": "k" * 257})
+        assert oversized.status_code == 401
+
+    # 2. Fast-path HMAC API key auth never invokes legacy PBKDF2 fallback
+    def fail_legacy(*args, **kwargs):
+        raise AssertionError("Legacy PBKDF2 fallback must not run on HMAC cache hit")
+
+    with monkeypatch.context() as m:
+        m.setattr(deps, "api_key_legacy_lookup_hashes", fail_legacy)
+        fast_resp = await client.get("/v1/accounts", headers={"X-API-Key": TEST_API_KEY})
+        assert fast_resp.status_code == 200
+
+    # 3. Legacy PBKDF2-hashed key succeeds when ALLOW_LEGACY_API_KEY_HASHES=True, fails when False
+    legacy_raw_key = "pk_live_legacy_pbkdf2_only_key_9876543210"
+    legacy_pbkdf2_hash = security._pbkdf2_hex(
+        legacy_raw_key,
+        security.API_KEY_SALT_PREFIX + settings.CREDENTIAL_HASH_SECRET.encode("utf-8"),
+    )
+    test_db.add(APIKeyRecord(key_hash=legacy_pbkdf2_hash, name="Legacy PBKDF2 Key", is_active=True))
+    await test_db.commit()
+
+    monkeypatch.setattr(settings, "ALLOW_LEGACY_API_KEY_HASHES", True)
+    allowed_resp = await client.get("/v1/accounts", headers={"X-API-Key": legacy_raw_key})
+    assert allowed_resp.status_code == 200
+
+    monkeypatch.setattr(settings, "ALLOW_LEGACY_API_KEY_HASHES", False)
+    denied_resp = await client.get("/v1/accounts", headers={"X-API-Key": legacy_raw_key})
+    assert denied_resp.status_code == 401
 
 
 @pytest.mark.asyncio

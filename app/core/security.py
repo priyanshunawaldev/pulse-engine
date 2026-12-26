@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
@@ -43,8 +44,9 @@ end
 """
 
 
-# Salt prefix constants for PBKDF2 key derivation
+# Salt prefix constants for API key HMAC and PBKDF2 key derivation
 API_KEY_SALT_PREFIX = b"pulseengine_api_key_salt:"
+API_KEY_HMAC_PREFIX = "hmac_sha256"
 CLIENT_SECRET_SALT_PREFIX = b"pulseengine_client_secret_salt:"
 PBKDF2_ITERATIONS = 10_000
 CLIENT_SECRET_VERSION_PREFIX = "pbkdf2_sha256"
@@ -52,6 +54,28 @@ CLIENT_SECRET_VERSION_PREFIX = "pbkdf2_sha256"
 
 def _legacy_sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _dedup_credential_secrets() -> list[str]:
+    """Deduplicate active, rotated, and legacy SECRET_KEY values preserving order."""
+    return list(
+        dict.fromkeys(
+            [
+                settings.CREDENTIAL_HASH_SECRET,
+                *settings.CREDENTIAL_HASH_PREVIOUS_SECRETS,
+                settings.SECRET_KEY,
+            ]
+        )
+    )
+
+
+def _hmac_api_key(api_key: str, secret: str) -> str:
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        API_KEY_SALT_PREFIX + api_key.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{API_KEY_HMAC_PREFIX}${digest}"
 
 
 def _pbkdf2_hex(value: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> str:
@@ -65,23 +89,44 @@ def _pbkdf2_hex(value: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) ->
 
 def hash_api_key(api_key: str, salt: bytes | None = None, iterations: int = PBKDF2_ITERATIONS) -> str:
     """
-    Hash raw API key using PBKDF2-HMAC-SHA256 for secure, computationally expensive storage.
-    Uses CREDENTIAL_HASH_SECRET (independent of JWT SECRET_KEY) with a dedicated domain prefix.
+    Hash high-entropy random API keys using versioned keyed HMAC-SHA256:
+    `hmac_sha256$<64-hex>` (independent of JWT SECRET_KEY).
+    If an explicit salt is supplied, preserves PBKDF2-HMAC-SHA256 derivation for that salt.
     """
-    effective_salt = salt if salt is not None else (API_KEY_SALT_PREFIX + settings.CREDENTIAL_HASH_SECRET.encode("utf-8"))
-    return _pbkdf2_hex(api_key, effective_salt, iterations=iterations)
+    if salt is not None:
+        return _pbkdf2_hex(api_key, salt, iterations=iterations)
+    return _hmac_api_key(api_key, settings.CREDENTIAL_HASH_SECRET)
+
+
+def api_key_hmac_lookup_hashes(api_key: str) -> list[str]:
+    """Fast O(1) keyed HMAC-SHA256 lookup candidates across current and rotated secrets."""
+    secrets_list = list(
+        dict.fromkeys([settings.CREDENTIAL_HASH_SECRET, *settings.CREDENTIAL_HASH_PREVIOUS_SECRETS])
+    )
+    return list(dict.fromkeys(_hmac_api_key(api_key, secret) for secret in secrets_list))
+
+
+def api_key_legacy_lookup_hashes(api_key: str) -> list[str]:
+    """
+    Legacy PBKDF2 (deduplicated secrets) + bare SHA-256 lookup candidates.
+    Offload off the event loop via asyncio.to_thread.
+    """
+    candidates = [
+        _pbkdf2_hex(api_key, API_KEY_SALT_PREFIX + secret.encode("utf-8"))
+        for secret in _dedup_credential_secrets()
+    ]
+    candidates.append(_legacy_sha256(api_key))
+    return list(dict.fromkeys(candidates))
 
 
 def api_key_lookup_hashes(api_key: str) -> list[str]:
     """
-    Return candidate lookup hashes for an API key across current, rotated,
-    legacy SECRET_KEY-salted PBKDF2, and legacy SHA-256 formats.
+    Return candidate lookup hashes for an API key across current HMAC-SHA256,
+    rotated HMAC secrets, and (when enabled) legacy PBKDF2/SHA-256 formats.
     """
-    candidates: list[str] = [hash_api_key(api_key)]
-    for prev_secret in settings.CREDENTIAL_HASH_PREVIOUS_SECRETS:
-        candidates.append(_pbkdf2_hex(api_key, API_KEY_SALT_PREFIX + prev_secret.encode("utf-8")))
-    candidates.append(_pbkdf2_hex(api_key, API_KEY_SALT_PREFIX + settings.SECRET_KEY.encode("utf-8")))
-    candidates.append(_legacy_sha256(api_key))
+    candidates = api_key_hmac_lookup_hashes(api_key)
+    if settings.ALLOW_LEGACY_API_KEY_HASHES:
+        candidates.extend(api_key_legacy_lookup_hashes(api_key))
     return list(dict.fromkeys(candidates))
 
 

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     CREDENTIAL_HASH_PREVIOUS_SECRETS: list[str] = []
     ADMIN_API_KEY: str | None = None
     API_KEY_HEADER: str = "X-API-Key"
+    ALLOW_LEGACY_API_KEY_HASHES: bool = True
 
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173", "http://localhost:8000"]

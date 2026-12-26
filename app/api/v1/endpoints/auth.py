@@ -139,7 +139,7 @@ async def generate_api_key(
     session: AsyncSession = Depends(get_db),
     _: None = Depends(require_admin_key),
 ) -> APIKeyResponseSchema:
-    """Generate a new API key. Raw key is returned once; subsequent lookups use SHA-256 hash."""
+    """Generate a new API key. Raw key is returned once; subsequent lookups use keyed HMAC-SHA256."""
     raw_key = f"pk_live_{secrets.token_urlsafe(32)}"
     key_hash = hash_api_key(raw_key)
 
